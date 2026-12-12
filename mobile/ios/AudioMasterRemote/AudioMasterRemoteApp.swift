@@ -1,6 +1,7 @@
 import SwiftUI
 import UniformTypeIdentifiers
 import AVFoundation
+import UIKit
 
 private let cyan = Color(red: 0.22, green: 0.74, blue: 0.89)
 private let violet = Color(red: 0.64, green: 0.57, blue: 0.98)
@@ -18,11 +19,13 @@ struct AudioMasterRemoteApp: App {
     }
 }
 
-struct ImportedTrack: Identifiable {
-    let id = UUID()
-    let name: String
-    let url: URL
-    var offset: Double = 0
+struct PreviewPair {
+    let trackID: UUID
+    let original: URL
+    let mastered: URL
+    let originalLU: Double
+    let masteredLU: Double
+    let duration: Double
 }
 
 @MainActor
@@ -43,6 +46,7 @@ final class Workspace: ObservableObject {
     @Published var error: String?
     @Published var connected = false
     @Published var busy = false
+    @Published private(set) var importing = false
     @Published var message = ""
     @Published var exports: [String: URL] = [:]
     @Published var address = UserDefaults.standard.string(forKey: "remoteAddress") ?? ""
@@ -51,13 +55,55 @@ final class Workspace: ObservableObject {
     @Published var checking = false
     @Published var checkedAt: Date?
     @Published var checkNote = "No connection check yet."
+    @Published private(set) var backendProbe = "Not checked"
+    @Published private(set) var recentEvents: [String] = []
+    private var operation = "idle"
+    private var lastJobState = "idle"
+
+    // Only allow predefined stages, counts and error codes into the shareable log.
+    // Never include URLs, filenames, request bodies, tokens or raw server messages.
+    func record(_ event: String) {
+        let time = ISO8601DateFormatter().string(from: Date())
+        recentEvents.append("\(time)  \(event)")
+        if recentEvents.count > 60 { recentEvents.removeFirst(recentEvents.count - 60) }
+    }
+    private func diagnosticError(_ error: Error) -> String {
+        if let remote = error as? RemoteError {
+            return remote.httpStatus.map { "HTTP \($0)" } ?? "AudioMaster validation error"
+        }
+        let ns = error as NSError
+        let category: String
+        switch ns.domain {
+        case NSURLErrorDomain: category = "Network"
+        case NSCocoaErrorDomain: category = "Files/Foundation"
+        case NSPOSIXErrorDomain: category = "System"
+        case "AVFoundationErrorDomain": category = "Audio decoder"
+        default: category = "Application"
+        }
+        return "\(category) code \(ns.code)"
+    }
+    private func recordFailure(_ stage: String, _ error: Error) {
+        record("\(stage) failed: \(diagnosticError(error))")
+    }
     @Published var availability: [String: Bool] = [:]
     @Published var latency: Int?
     @Published var pairedAt = UserDefaults.standard.object(forKey: "pairedAt") as? Date
     @Published var preferredName = UserDefaults.standard.string(forKey: "macName") ?? "Mac"
     var savedPairing: Bool { !PairingKey.read().isEmpty && UserDefaults.standard.string(forKey: "remoteAddress") != nil }
     @Published var previewSide = "Original"
+    @Published private(set) var preview: PreviewPair?
+    private var pendingPreview: (trackID: UUID, url: URL)?
+    var previewPending: Bool { pendingPreview != nil }
+    private var previewPlayer = false
+    private var savedPreviewPosition: Double = 0
+    var previewPosition: Double { previewPlayer ? player?.currentTime ?? 0 : savedPreviewPosition }
+    var previewPlaying: Bool { previewPlayer && player?.isPlaying == true }
     private var player: AVAudioPlayer?
+    private var comparisonPlayers: [String: AVAudioPlayer] = [:]
+    private var comparisonKey: String?
+    private var fullComparisonTrack: UUID?
+    var fullComparisonPosition: Double { fullComparisonTrack == selected ? player?.currentTime ?? 0 : 0 }
+    var fullComparisonPlaying: Bool { fullComparisonTrack == selected && player?.isPlaying == true }
     private var activeID: String?
     private var activeAPI: RemoteAPI?
     private var work: Task<Void, Never>?
@@ -71,6 +117,7 @@ final class Workspace: ObservableObject {
     }
     private func verify(save: Bool) async {
         let started = Date()
+        record("Connection: checking authenticated health")
         do {
             let api = try connection()
             let health = try await api.health()
@@ -84,11 +131,22 @@ final class Workspace: ObservableObject {
             connected = true
             latency = Int(Date().timeIntervalSince(started) * 1000)
             checkNote = "The Mac authenticated this iPhone successfully."
-            message = "Connected to Mac"
-            availability = (try? await api.backends())?.backends ?? [:]
+            if !importing { message = "Connected to Mac" }
+            record("Health authenticated; API \(health.api); \(latency ?? 0) ms")
+            do {
+                availability = try await api.backends().backends
+                backendProbe = availability.isEmpty ? "CLI returned no readiness results" : "\(availability.count) backend results"
+                record("Backend check: " + backendProbe)
+            } catch {
+                availability = [:]
+                backendProbe = diagnosticError(error)
+                recordFailure("Backend check", error)
+            }
         } catch {
             connected = false; availability = [:]; latency = nil
+            backendProbe = "Not checked (health failed)"
             checkNote = error.localizedDescription
+            recordFailure("Authenticated health", error)
         }
         checkedAt = Date()
     }
@@ -97,6 +155,7 @@ final class Workspace: ObservableObject {
         checking = true
         defer { checking = false }
         do {
+            record("Pairing: code exchange requested")
             let newToken = try await RemoteAPI.pair(address: mac.address, code: code)
             let api = try RemoteAPI(address: mac.address, token: newToken)
             let health = try await api.health()
@@ -106,7 +165,7 @@ final class Workspace: ObservableObject {
             pairedAt = Date()
             UserDefaults.standard.set(pairedAt, forKey: "pairedAt")
             await verify(save: true)
-        } catch { checkNote = error.localizedDescription; self.error = error.localizedDescription }
+        } catch { recordFailure("Pairing", error); checkNote = error.localizedDescription; self.error = error.localizedDescription }
     }
     func reconnect() async {
         if savedPairing && !checking && !locked {
@@ -136,79 +195,151 @@ final class Workspace: ObservableObject {
         maxOffset = 1.5; albumMode = true; saveDefaults()
     }
     var diagnostics: String {
-        "AudioMaster Remote 0.2.0 / build 2\nPairing: \(savedPairing ? "Saved" : "None")\nConnection: \(connected ? "Authenticated" : "Not connected")\nLatency: \(latency.map { String($0) } ?? "Unknown") ms\nBackends: \(availability.keys.sorted().map { "\($0): \(availability[$0] == true ? "Ready" : "Unavailable")" }.joined(separator: ", "))\nJob: \(status?.state ?? "Idle")"
+        let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.2.0"
+        let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "3"
+        let checkTime = checkedAt.map { ISO8601DateFormatter().string(from: $0) } ?? "Never"
+        let transport = URLComponents(string: address)?.scheme == "https" ? "HTTPS" : (address.isEmpty ? "Not set" : "HTTP (private LAN/VPN)")
+        let currentJob = status.flatMap { ["uploading", "queued", "running", "complete", "failed", "cancelled"].contains($0.state) ? $0.state : "Unknown" } ?? "Idle"
+        let statuses = ["native", "matchering", "ai", "local-ml"].map { name in
+            let state = availability[name].map { $0 ? "Ready" : "Unavailable" } ?? "Unknown"
+            return "  \(name): \(state)"
+        }.joined(separator: "\n")
+        return """
+        AudioMaster Remote \(version) / build \(build)
+        OS: \(UIDevice.current.systemName) \(UIDevice.current.systemVersion)
+        Device type: \(UIDevice.current.model)
+        Pairing: \(savedPairing ? "Saved" : "None")
+        Connection: \(connected ? "Authenticated" : "Not connected")
+        Transport: \(transport)
+        Last health check: \(checkTime)
+        Health round trip: \(latency.map { "\($0) ms" } ?? "Unknown")
+        Backend probe: \(backendProbe)
+        Backends:
+        \(statuses)
+        Selected backend/provider: \(backend) / \(provider)
+        Output: \(format), \(depth)-bit, \(target) LUFS
+        Workspace: \(tracks.count) tracks; reference \(reference == nil ? "absent" : "present")
+        Import: \(importing ? "Running" : "Idle")
+        Job: \(currentJob)
+        Last operation: \(operation); last job state: \(lastJobState)
+        Upload progress: \(status?.uploaded ?? 0)/\(status?.expected ?? 0)
+        Results: \(results.count); preview: \(preview == nil ? "Not rendered" : "Ready")
+        Note: AI readiness is reported by the Mac CLI; it does not identify the failing provider or include raw CLI logs.
+
+        Recent events (current app session, UTC):
+        \(recentEvents.isEmpty ? "None" : recentEvents.joined(separator: "\n"))
+        """
     }
     func importFiles(_ urls: [URL], asReference: Bool) {
-        guard !busy && activeID == nil else { return }
-        do {
-            guard asReference || tracks.count + urls.count <= 20 else { throw RemoteError(message: "Select up to 20 songs.") }
-            for url in urls {
-                let access = url.startAccessingSecurityScopedResource()
-                defer { if access { url.stopAccessingSecurityScopedResource() } }
-                let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
-                try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-                let dest = folder.appendingPathComponent(url.lastPathComponent)
-                try FileManager.default.copyItem(at: url, to: dest)
-                let track = ImportedTrack(name: url.lastPathComponent, url: dest)
-                if asReference {
+        record("Picker returned \(urls.count) item(s); reference=\(asReference)")
+        guard !locked else {
+            record("Import blocked: active workspace job")
+            error = "Finish or clear the current job before importing audio."
+            return
+        }
+        importing = true
+        operation = "import"
+        record("Import staging started")
+        message = asReference ? "Importing reference…" : "Importing audio files…"
+        let limit = asReference ? 1 : 20 - tracks.count
+        Task {
+            defer { importing = false }
+            do {
+                let staged = try await Task.detached(priority: .userInitiated) {
+                    try AudioImport.stage(urls, limit: limit)
+                }.value
+                if asReference, let track = staged.first {
                     if let old = reference { try? FileManager.default.removeItem(at: old.url.deletingLastPathComponent()) }
                     reference = track
-                    break
+                } else {
+                    tracks.append(contentsOf: staged)
+                    selected = selected ?? staged.first?.id
                 }
-                tracks.append(track)
-                selected = selected ?? track.id
+                results = []
+                report = nil
+                record("Import staged \(staged.count) item(s) successfully")
+                message = asReference ? "Reference imported" : "Imported \(staged.count) audio file\(staged.count == 1 ? "" : "s")"
+            } catch {
+                self.error = error.localizedDescription
+                recordFailure("Import staging", error)
+                message = "Import failed: \(error.localizedDescription)"
             }
-            results = []
-            report = nil
-        } catch { self.error = error.localizedDescription }
+        }
     }
     func deleteTracks(at offsets: IndexSet) {
-        guard !busy && activeID == nil else { return }
+        guard !locked else { return }
         stopPlaying()
         for i in offsets { try? FileManager.default.removeItem(at: tracks[i].url.deletingLastPathComponent()) }
         tracks.remove(atOffsets: offsets)
+        if let preview, !tracks.contains(where: { $0.id == preview.trackID }) { clearPreview() }
         if !tracks.contains(where: { $0.id == selected }) { selected = tracks.first?.id }
         results = []; report = nil
     }
-    var locked: Bool { busy || activeID != nil }
+    var locked: Bool { importing || busy || activeID != nil }
     var selectedResult: TrackResult? {
         guard let i = tracks.firstIndex(where: { $0.id == selected }) else { return nil }
         return results.first(where: { $0.index == i })
     }
-    func start(analyze: Bool) {
+    func start(analyze: Bool, renderPreview: Bool = false) {
         guard !locked && !tracks.isEmpty else { return }
+        let chosen = tracks.first { $0.id == selected }
+        if renderPreview && chosen == nil { return }
         busy = true
+        operation = renderPreview ? "preview" : (analyze ? "analysis" : "mastering")
+        lastJobState = "starting"
+        record("Job requested: " + operation)
         stopPlaying()
-        results = []
-        report = nil
-        exports = [:]
+        if !renderPreview {
+            results = []
+            report = nil
+            exports = [:]
+        } else { clearPreview() }
         status = nil
-        let snapshot = tracks
+        let snapshot = renderPreview ? chosen.map { [$0] } ?? [] : tracks
         let ref = analyze ? nil : reference
-        let spec = JobSpec(tracks: snapshot.map(\.name), reference: ref?.name,
-                           mode: analyze ? "analyze" : (albumMode && snapshot.count > 1 ? "album" : "batch"),
-                           backend: analyze ? "native" : backend, provider: provider, format: format,
-                           bit_depth: depth, target_lufs: target, max_relative_offset_lu: maxOffset, offsets: snapshot.map(\.offset))
+        let spec = JobSpec(tracks: renderPreview ? ["preview.wav"] : snapshot.map(\.name), reference: ref?.name,
+                           mode: analyze ? "analyze" : (!renderPreview && albumMode && snapshot.count > 1 ? "album" : "batch"),
+                           backend: analyze ? "native" : backend, provider: provider, format: renderPreview ? "wav" : format,
+                           bit_depth: renderPreview ? 32 : depth, target_lufs: target, max_relative_offset_lu: maxOffset, offsets: renderPreview ? [0] : snapshot.map(\.offset))
         work = Task {
-            defer { busy = false }
+            defer {
+                busy = false
+                if activeID == nil { discardPendingPreview() }
+            }
             do {
+                var inputs = snapshot
+                if renderPreview, let chosen {
+                    message = "Preparing 30-second preview"
+                    let excerpt = try await Task.detached(priority: .userInitiated) {
+                        try PreviewAudio.excerpt(chosen.url)
+                    }.value
+                    pendingPreview = (chosen.id, excerpt)
+                    inputs = [ImportedTrack(name: "preview.wav", url: excerpt)]
+                    record("Preview excerpt decoded")
+                }
+                try Task.checkCancellation()
                 let api = try connection()
                 activeAPI = api
                 message = "Creating job"
+                record("Creating Mac job")
                 let created = try await api.create(spec)
                 activeID = created.id
                 status = created
-                for (index, track) in (snapshot + (ref.map { [$0] } ?? [])).enumerated() {
+                for (index, track) in (inputs + (ref.map { [$0] } ?? [])).enumerated() {
                     try Task.checkCancellation()
                     message = "Uploading \(index + 1) of \(created.expected)"
                     status = try await api.upload(track.url, job: created.id, index: index)
+                    record("Uploaded \(index + 1)/\(created.expected)")
                 }
                 try Task.checkCancellation()
+                record("Starting Mac rendering")
                 status = try await api.start(created.id)
                 try await poll(api, id: created.id)
             } catch is CancellationError {
+                record("Job waiting cancelled")
                 message = "Stopped waiting; cancel or reconnect to the job."
             } catch {
+                recordFailure("Job at " + operation, error)
                 self.error = error.localizedDescription
                 message = activeID == nil ? "Request failed" : "Connection interrupted — resume or cancel"
             }
@@ -218,8 +349,43 @@ final class Workspace: ObservableObject {
         while true {
             let value = try await api.status(id)
             status = value
+            if ["uploading", "queued", "running", "complete", "failed", "cancelled"].contains(value.state),
+               lastJobState != value.state {
+                record("Mac job state: " + value.state)
+                lastJobState = value.state
+            }
             message = value.message
             if value.terminal {
+                if let pending = pendingPreview {
+                    if value.state == "complete" {
+                        guard let result = value.results.first, let file = result.output_id, let name = result.output_name,
+                              let originalLU = result.source?.lufs_integrated, let masteredLU = result.delivered?.lufs_integrated,
+                              originalLU.isFinite, masteredLU.isFinite,
+                              let duration = result.source?.metadata.duration_secs, duration.isFinite, duration > 0 else {
+                            throw RemoteError(message: "Preview was not verified by the Mac.")
+                        }
+                        message = "Downloading preview"
+                        let output = try await api.download(job: id, file: file, name: name)
+                        do { try await api.delete(id) }
+                        catch {
+                            try? FileManager.default.removeItem(at: output.deletingLastPathComponent())
+                            throw error
+                        }
+                        preview = PreviewPair(trackID: pending.trackID, original: pending.url, mastered: output,
+                                              originalLU: originalLU, masteredLU: masteredLU, duration: min(30, duration))
+                        pendingPreview = nil
+                        savedPreviewPosition = 0
+                        previewSide = "Mastered"
+                        message = "30-second preview ready"
+                        record("Preview fetched and Mac job cleaned")
+                    } else {
+                        if value.state == "failed" { error = value.message }
+                        try await api.delete(id)
+                        discardPendingPreview()
+                    }
+                    activeID = nil; activeAPI = nil; status = nil
+                    return
+                }
                 results = value.results
                 report = value.report
                 if value.state == "failed" { error = value.message }
@@ -240,7 +406,7 @@ final class Workspace: ObservableObject {
         work = Task {
             defer { busy = false }
             do { try await poll(api, id: id) }
-            catch { self.error = error.localizedDescription }
+            catch { recordFailure("Resume job", error); self.error = error.localizedDescription }
         }
     }
     func cancel() async {
@@ -260,6 +426,7 @@ final class Workspace: ObservableObject {
         do {
             try await api.delete(id)
             activeID = nil; activeAPI = nil
+            discardPendingPreview()
             status = nil
             message = "Ready"
         } catch { self.error = error.localizedDescription }
@@ -268,14 +435,18 @@ final class Workspace: ObservableObject {
         guard let id = activeID, let api = activeAPI, !busy else { return }
         busy = true
         defer { busy = false }
-        do { exports[file] = try await api.download(job: id, file: file, name: name) }
-        catch { self.error = error.localizedDescription }
+        do {
+            exports[file] = try await api.download(job: id, file: file, name: name)
+            record("Output download completed")
+        } catch { recordFailure("Output download", error); self.error = error.localizedDescription }
     }
-    func play(_ url: URL) {
+    func play(_ url: URL, volume: Float = 1, position: Double = 0) {
         do {
             stopPlaying()
             try AVAudioSession.sharedInstance().setCategory(.playback)
             player = try AVAudioPlayer(contentsOf: url)
+            player?.volume = volume
+            if let player { player.currentTime = min(max(0, position), player.duration) }
             player?.prepareToPlay()
             playing = player?.play() ?? false
         } catch { self.error = error.localizedDescription }
@@ -286,26 +457,136 @@ final class Workspace: ObservableObject {
               let id = result.output_id, let output = exports[id],
               let originalLU = result.source?.lufs_integrated, let masteredLU = result.delivered?.lufs_integrated,
               originalLU.isFinite, masteredLU.isFinite else { return }
-        let position = player?.currentTime ?? 0
-        let quietest = min(originalLU, masteredLU)
-        let level = side == "Original" ? originalLU : masteredLU
-        play(side == "Original" ? track.url : output)
-        if let player {
-            player.volume = Float(pow(10.0, (quietest - level) / 20.0))
-            player.currentTime = min(position, player.duration)
+        let position = fullComparisonPosition
+        if switchComparison(key: "full-" + track.id.uuidString, original: track.url, mastered: output,
+                            originalLU: originalLU, masteredLU: masteredLU, side: side, position: position) {
+            fullComparisonTrack = track.id
+            previewPlayer = false
+            previewSide = side
         }
-        previewSide = side
     }
-    func stopPlaying() { player?.stop(); player = nil; playing = false }
+    func auditionPreview(_ side: String) {
+        guard let preview, preview.trackID == selected else { return }
+        let position = previewPosition >= preview.duration ? 0 : previewPosition
+        if switchComparison(key: "preview-" + preview.trackID.uuidString, original: preview.original, mastered: preview.mastered,
+                            originalLU: preview.originalLU, masteredLU: preview.masteredLU, side: side, position: position) {
+            previewPlayer = true
+            fullComparisonTrack = nil
+            savedPreviewPosition = position
+            previewSide = side
+        }
+    }
+    // Prepare both players once; switch at the shared playhead without re-decoding
+    // or briefly playing at an unmatched gain.
+    private func switchComparison(key: String, original: URL, mastered: URL, originalLU: Double,
+                                  masteredLU: Double, side: String, position: Double) -> Bool {
+        do {
+            if comparisonKey != key {
+                stopPlaying()
+                try AVAudioSession.sharedInstance().setCategory(.playback)
+                let a = try AVAudioPlayer(contentsOf: original)
+                let b = try AVAudioPlayer(contentsOf: mastered)
+                a.volume = PreviewAudio.gain(loudness: originalLU, other: masteredLU)
+                b.volume = PreviewAudio.gain(loudness: masteredLU, other: originalLU)
+                a.prepareToPlay(); b.prepareToPlay()
+                comparisonPlayers = ["Original": a, "Mastered": b]
+                comparisonKey = key
+            }
+            guard let next = comparisonPlayers[side] else { return false }
+            player?.pause()
+            next.currentTime = position >= next.duration ? 0 : min(max(0, position), next.duration)
+            player = next
+            playing = next.play()
+            return true
+        } catch {
+            self.error = error.localizedDescription
+            return false
+        }
+    }
+    func pausePreview() { if previewPlayer { player?.pause(); playing = false } }
+    func pauseFullComparison() { if fullComparisonTrack == selected { player?.pause(); playing = false } }
+    func seekFullComparison(_ time: Double) {
+        if fullComparisonTrack == selected, let player { player.currentTime = min(max(0, time), player.duration) }
+    }
+    func seekPreview(_ time: Double) {
+        guard let preview else { return }
+        savedPreviewPosition = min(max(0, time), preview.duration)
+        if previewPlayer { player?.currentTime = savedPreviewPosition }
+    }
+    func stopPlaying() {
+        if previewPlayer { savedPreviewPosition = player?.currentTime ?? 0 }
+        previewPlayer = false
+        fullComparisonTrack = nil
+        for comparison in comparisonPlayers.values { comparison.stop() }
+        comparisonPlayers = [:]
+        comparisonKey = nil
+        player?.stop(); player = nil; playing = false
+    }
+    private func discardPendingPreview() {
+        if let pendingPreview { try? FileManager.default.removeItem(at: pendingPreview.url.deletingLastPathComponent()) }
+        pendingPreview = nil
+    }
+    private func clearPreview() {
+        if previewPlayer { stopPlaying() }
+        if let preview {
+            for url in [preview.original, preview.mastered] {
+                try? FileManager.default.removeItem(at: url.deletingLastPathComponent())
+            }
+        }
+        preview = nil
+        savedPreviewPosition = 0
+    }
+}
+
+/// Keep the UIKit delegate alive for the complete picker presentation.
+private struct AudioDocumentPicker: UIViewControllerRepresentable {
+    let multiple: Bool
+    let onSelection: ([URL]?) -> Void
+
+    func makeCoordinator() -> Coordinator { Coordinator(onSelection: onSelection) }
+
+    func makeUIViewController(context: Context) -> UIDocumentPickerViewController {
+        let picker = UIDocumentPickerViewController(forOpeningContentTypes: [.audio], asCopy: true)
+        picker.allowsMultipleSelection = multiple
+        picker.delegate = context.coordinator
+        return picker
+    }
+
+    func updateUIViewController(_ uiViewController: UIDocumentPickerViewController, context: Context) {
+        context.coordinator.onSelection = onSelection
+    }
+
+    final class Coordinator: NSObject, UIDocumentPickerDelegate {
+        var onSelection: ([URL]?) -> Void
+        private var completed = false
+        init(onSelection: @escaping ([URL]?) -> Void) { self.onSelection = onSelection }
+
+        func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
+            finish(urls)
+        }
+
+        func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) {
+            finish(nil)
+        }
+
+        private func finish(_ urls: [URL]?) {
+            guard !completed else { return }
+            completed = true
+            onSelection(urls)
+        }
+    }
+}
+
+private enum WorkspaceSheet: String, Identifiable {
+    case settings, tracks, reference
+    var id: String { rawValue }
 }
 
 struct WorkspaceView: View {
     @StateObject private var model = Workspace()
-    @State private var importer = false
-    @State private var referenceImport = false
+    @State private var activeSheet: WorkspaceSheet?
     @State private var tab = 0
     @State private var clearJob = false
-    @State private var settingsShown = false
     @State private var showIntroduction = false
     @AppStorage("hasSeenIntroduction") private var seenIntroduction = false
     @State private var healthTab = false
@@ -325,10 +606,10 @@ struct WorkspaceView: View {
                 .navigationTitle(model.tracks.isEmpty ? "" : "AudioMaster")
                 .toolbar {
                     ToolbarItem(placement: .topBarLeading) {
-                        Button { settingsShown = true } label: { Image(systemName: "gearshape") }.accessibilityLabel("Settings")
+                        Button { activeSheet = .settings } label: { Image(systemName: "gearshape") }.accessibilityLabel("Settings")
                     }
                     ToolbarItem(placement: .topBarTrailing) {
-                        Button { referenceImport = false; importer = true } label: { Image(systemName: "plus") }
+                        Button { activeSheet = .tracks } label: { Image(systemName: "plus") }
                             .disabled(model.locked)
                             .accessibilityLabel("Import songs")
                     }
@@ -350,22 +631,27 @@ struct WorkspaceView: View {
             .tabItem { Label("Mac", systemImage: "desktopcomputer") }.tag(2)
         }
         .task { await model.reconnect(); if !seenIntroduction { showIntroduction = true } }
-        .sheet(isPresented: $settingsShown) {
-            NavigationStack {
-                settings.toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { settingsShown = false } } }
+        .sheet(item: $activeSheet) { sheet in
+            switch sheet {
+            case .settings:
+                NavigationStack {
+                    settings.toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { activeSheet = nil } } }
+                }
+                .presentationDragIndicator(.visible)
+            case .tracks, .reference:
+                AudioDocumentPicker(multiple: sheet == .tracks) { urls in
+                    // Deliver the selection from the delegate, not from sheet dismissal.
+                    activeSheet = nil
+                    if let urls { model.importFiles(urls, asReference: sheet == .reference) }
+                    else { model.record("File picker cancelled") }
+                }
+                .onAppear { model.record(sheet == .reference ? "Reference picker opened" : "Track picker opened") }
             }
-            .presentationDragIndicator(.visible)
         }
         .fullScreenCover(isPresented: $showIntroduction) {
             IntroductionView {
                 seenIntroduction = true
                 showIntroduction = false
-            }
-        }
-        .fileImporter(isPresented: $importer, allowedContentTypes: [.audio], allowsMultipleSelection: !referenceImport) { result in
-            switch result {
-            case .success(let urls): model.importFiles(urls, asReference: referenceImport)
-            case .failure(let error): model.error = error.localizedDescription
             }
         }
         .confirmationDialog("Remove all imported songs?", isPresented: $clearFiles, titleVisibility: .visible) {
@@ -414,9 +700,9 @@ struct WorkspaceView: View {
                 .foregroundStyle(LinearGradient(colors: [cyan, violet], startPoint: .leading, endPoint: .trailing))
                 .minimumScaleFactor(0.65).lineLimit(1)
             Text("AI-powered audio mastering").font(.subheadline).foregroundStyle(.secondary)
-            Button { referenceImport = false; importer = true } label: {
+            Button { activeSheet = .tracks } label: {
                 Label("Import Audio Files", systemImage: "plus").font(.headline).frame(maxWidth: .infinity).padding(15)
-            }.buttonStyle(.borderedProminent).tint(cyan).foregroundStyle(.black)
+            }.buttonStyle(.borderedProminent).tint(cyan).foregroundStyle(.black).disabled(model.locked)
             Text("Choose audio from Files or iCloud Drive").font(.caption).foregroundStyle(.secondary)
             VStack(spacing: 8) {
                 feature("Batch mastering", available: model.availability["native"])
@@ -436,9 +722,9 @@ struct WorkspaceView: View {
     private var trackList: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
-                Button { referenceImport = false; importer = true } label: { Label("Add Files", systemImage: "plus") }
+                Button { activeSheet = .tracks } label: { Label("Add Files", systemImage: "plus") }
                     .buttonStyle(.borderedProminent).disabled(model.locked)
-                Button { referenceImport = true; importer = true } label: { Label("Reference", systemImage: "waveform.badge.magnifyingglass") }
+                Button { activeSheet = .reference } label: { Label("Reference", systemImage: "waveform.badge.magnifyingglass") }
                     .buttonStyle(.bordered).disabled(model.locked)
                 Spacer()
             }
@@ -501,6 +787,7 @@ struct WorkspaceView: View {
             if let track = model.tracks.first(where: { $0.id == model.selected }) {
                 WaveformOverview(url: track.url)
             }
+            previewCard
             if let result = model.selectedResult, let source = result.source {
                 Text(result.name).font(.caption).foregroundStyle(.secondary)
                 loudnessMeters(source)
@@ -519,13 +806,7 @@ struct WorkspaceView: View {
                     metricCard("Momentary LUFS", source.lufs_momentary_max, result.delivered?.lufs_momentary_max, "")
                 }
                 if let outputID = result.output_id, model.exports[outputID] != nil {
-                    Text("Level-matched A/B").font(.headline)
-                    Text("Compare source and delivered master at the same position, with the louder file attenuated.").font(.caption).foregroundStyle(.secondary)
-                    HStack {
-                        Button("Original") { model.compare("Original") }.buttonStyle(.bordered)
-                        Button("Mastered") { model.compare("Mastered") }.buttonStyle(.bordered)
-                    }
-                    Text(model.previewSide).font(.caption).foregroundStyle(cyan)
+                    fullComparisonCard(result: result, source: source)
                 }
                 Text("\(source.metadata.format) · \(source.metadata.sample_rate) Hz · \(source.metadata.channels) ch").font(.caption).foregroundStyle(.secondary)
                 if let target = result.assigned_target_lufs { Text("Assigned target: \(metric(target, " LUFS"))").font(.caption).foregroundStyle(violet) }
@@ -534,6 +815,50 @@ struct WorkspaceView: View {
                 Text("Run Analyze All to see loudness, dynamics and frequency balance.").font(.subheadline).foregroundStyle(.secondary)
             }
         }.padding(16).background(panel, in: RoundedRectangle(cornerRadius: 22))
+    }
+    private func fullComparisonCard(result: TrackResult, source: Analysis) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+                    Text("Level-matched full master A/B").font(.headline)
+                    Text("Compare source and delivered master at the same position, with the louder file attenuated.").font(.caption).foregroundStyle(.secondary)
+                    TimelineView(.periodic(from: .now, by: 0.2)) { _ in
+                        VStack(alignment: .leading, spacing: 8) {
+                            HStack {
+                                Button("A · Original") { model.compare("Original") }.buttonStyle(.bordered)
+                                Button("B · Mastered") { model.compare("Mastered") }.buttonStyle(.bordered)
+                                if model.fullComparisonPlaying { Button("Pause", systemImage: "pause") { model.pauseFullComparison() }.labelStyle(.iconOnly) }
+                            }
+                            let duration = min(source.metadata.duration_secs, result.delivered?.metadata.duration_secs ?? source.metadata.duration_secs)
+                            if duration.isFinite, duration > 0 {
+                                Slider(value: Binding(get: { min(model.fullComparisonPosition, duration) }, set: { model.seekFullComparison($0) }), in: 0...duration)
+                                    .accessibilityLabel("Master comparison playhead")
+                            }
+                        }
+                    }
+        }
+    }
+
+    private var previewCard: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("Level-matched A/B preview").font(.headline)
+            Text("Switch at the same playhead position without loudness bias. Uses your selected mastering settings.").font(.caption).foregroundStyle(.secondary)
+            Button("Render 30s preview", systemImage: "waveform") { model.start(analyze: false, renderPreview: true) }
+                .buttonStyle(.bordered)
+                .disabled(!model.connected || model.locked || model.selected == nil || (model.backend == "matchering" && model.reference == nil))
+            if let preview = model.preview, preview.trackID == model.selected {
+                TimelineView(.periodic(from: .now, by: 0.2)) { _ in
+                    VStack(alignment: .leading) {
+                        HStack {
+                            Button("A · Original") { model.auditionPreview("Original") }.buttonStyle(.bordered).tint(model.previewSide == "Original" ? cyan : .gray)
+                            Button("B · Mastered") { model.auditionPreview("Mastered") }.buttonStyle(.bordered).tint(model.previewSide == "Mastered" ? cyan : .gray)
+                            if model.previewPlaying { Button("Pause", systemImage: "pause") { model.pausePreview() }.labelStyle(.iconOnly) }
+                        }
+                        Slider(value: Binding(get: { min(model.previewPosition, preview.duration) }, set: { model.seekPreview($0) }), in: 0...preview.duration)
+                            .accessibilityLabel("Preview playhead")
+                        Text(String(format: "%.1f / %.1f s", model.previewPosition, preview.duration)).font(.caption.monospacedDigit())
+                    }
+                }
+            }
+        }.padding(12).background(canvasColor, in: RoundedRectangle(cornerRadius: 12))
     }
     private func metric(_ value: Double?, _ suffix: String) -> String {
         guard let value, value.isFinite else { return "—" }
@@ -654,7 +979,7 @@ struct WorkspaceView: View {
                     }
                     Text("Models and API keys are configured on the Mac.").font(.caption).foregroundStyle(.secondary)
                 }
-                Button { referenceImport = true; importer = true } label: {
+                Button { activeSheet = .reference } label: {
                     Label(model.reference?.name ?? "Choose reference track", systemImage: "music.note.list").lineLimit(1)
                 }.buttonStyle(.bordered)
                 if model.reference != nil {
@@ -672,6 +997,7 @@ struct WorkspaceView: View {
                 Picker("Bit depth", selection: $model.depth) { Text("16-bit").tag(16); Text("24-bit").tag(24); Text("32-bit").tag(32) }
                 Text("Limiter and encoded-file verification remain enabled.").font(.caption).foregroundStyle(.secondary)
             }.padding(16).background(panel, in: RoundedRectangle(cornerRadius: 22))
+            previewCard
             Button { model.start(analyze: false) } label: {
                 Label("Start Mastering", systemImage: "waveform.path").font(.headline).frame(maxWidth: .infinity).padding(12)
             }.buttonStyle(.borderless).glassEffect(.regular.tint(cyan.opacity(0.25)).interactive(), in: Capsule())
@@ -683,17 +1009,17 @@ struct WorkspaceView: View {
         VStack(alignment: .leading, spacing: 12) {
             if model.locked || !model.message.isEmpty {
                 HStack {
-                    if model.busy { ProgressView().tint(cyan) }
+                    if model.busy || model.importing { ProgressView().tint(cyan) }
                     Text(model.message.isEmpty ? "Working…" : model.message).font(.subheadline)
                     Spacer()
-                    if model.locked, model.status?.terminal != true {
+                    if model.locked, !model.importing, model.status?.terminal != true {
                         Button("Cancel", role: .destructive) { Task { await model.cancel() } }.font(.caption)
                     }
                 }
                 if model.busy, let status = model.status, status.state == "uploading", status.expected > 0 {
                     ProgressView(value: Double(status.uploaded), total: Double(status.expected)).tint(cyan)
                 }
-                if !model.busy && model.status?.terminal != true && model.locked {
+                if !model.busy && !model.importing && (model.status?.terminal != true || model.previewPending) && model.locked {
                     Button("Resume status") { model.resume() }
                 }
                 if let report = model.report {
@@ -739,9 +1065,9 @@ struct WorkspaceView: View {
     }
 
     private var settings: some View {
-        SettingsScreen(model: model, openPair: { healthTab = false; settingsShown = false; tab = 2 },
-                       openHealth: { healthTab = true; settingsShown = false; tab = 2 },
-                       replay: { settingsShown = false; DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { showIntroduction = true } })
+        SettingsScreen(model: model, openPair: { healthTab = false; activeSheet = nil; tab = 2 },
+                       openHealth: { healthTab = true; activeSheet = nil; tab = 2 },
+                       replay: { activeSheet = nil; DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { showIntroduction = true } })
     }
 
 }
@@ -998,7 +1324,7 @@ private struct DeviceSetupView: View {
                 Text("Support & network").font(.headline)
                 ShareLink(item: model.diagnostics) { Label("Share Diagnostics", systemImage: "square.and.arrow.up") }
                     .buttonStyle(.bordered)
-                Text("Report contains app, connection and engine status; no token, private file paths or audio.").font(.caption).foregroundStyle(.secondary)
+                Text("Report includes OS/build, authenticated health, backend probe, upload progress and recent timestamped events with error codes. No tokens, file names, network addresses or audio.").font(.caption).foregroundStyle(.secondary)
                 Divider()
                 Text("If discovery fails, check Wi-Fi, Mac firewall, Local Network permission and VPN routing.").font(.subheadline).foregroundStyle(.secondary)
                 Button("Return to pairing") { health = false }

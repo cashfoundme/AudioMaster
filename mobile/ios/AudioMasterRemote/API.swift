@@ -4,6 +4,11 @@ import Combine
 
 struct RemoteError: LocalizedError {
     let message: String
+    let httpStatus: Int?
+    init(message: String, httpStatus: Int? = nil) {
+        self.message = message
+        self.httpStatus = httpStatus
+    }
     var errorDescription: String? { message }
 }
 
@@ -172,7 +177,8 @@ struct RemoteAPI {
     private func check(_ response: URLResponse, data: Data? = nil) throws {
         guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
             let body = data.flatMap { try? JSONDecoder().decode([String:String].self, from: $0) }
-            throw RemoteError(message: body?["error"] ?? "Request failed (HTTP \((response as? HTTPURLResponse)?.statusCode ?? 0))")
+            throw RemoteError(message: body?["error"] ?? "Request failed (HTTP \((response as? HTTPURLResponse)?.statusCode ?? 0))",
+                              httpStatus: (response as? HTTPURLResponse)?.statusCode)
         }
     }
     private func json<T: Decodable>(_ path: String, method: String = "GET", body: Data? = nil) async throws -> T {
