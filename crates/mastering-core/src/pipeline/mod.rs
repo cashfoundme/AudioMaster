@@ -14,6 +14,9 @@ use crate::types::{
 /// threshold use the bounded streaming graph.
 const MAX_FILE_SIZE: u64 = 32 * 1024 * 1024 * 1024;
 
+/// Absolute delivered loudness error above which verification emits a warning.
+pub(crate) const LOUDNESS_WARNING_TOLERANCE_LU: f64 = 1.0;
+
 /// Supported audio formats for input
 const SUPPORTED_INPUT_EXTENSIONS: &[&str] = &[
     "wav", "aif", "aiff", "flac", "mp3", "ogg", "m4a", "aac", "wma",
@@ -483,7 +486,7 @@ fn verify_delivery(
         "Delivered-file verification produced non-finite loudness measurements"
     );
 
-    if (analysis.lufs_integrated - target_lufs).abs() > 1.0 {
+    if (analysis.lufs_integrated - target_lufs).abs() > LOUDNESS_WARNING_TOLERANCE_LU {
         warnings.push(MasteringWarning {
             code: "LOUDNESS_TARGET_MISS".into(),
             message: format!(

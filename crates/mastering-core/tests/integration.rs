@@ -4,6 +4,10 @@ use std::io::Write;
 use tempfile::NamedTempFile;
 
 fn create_test_wav() -> NamedTempFile {
+    create_test_wav_with_gain(1.0)
+}
+
+fn create_test_wav_with_gain(gain: f64) -> NamedTempFile {
     let mut file = NamedTempFile::with_suffix(".wav").unwrap();
 
     let sample_rate: u32 = 44100;
@@ -37,8 +41,8 @@ fn create_test_wav() -> NamedTempFile {
     // Write a 440Hz sine wave
     for i in 0..num_samples {
         let t = i as f64 / sample_rate as f64;
-        let sample_l = (16000.0 * (2.0 * std::f64::consts::PI * 440.0 * t).sin()) as i16;
-        let sample_r = (14000.0 * (2.0 * std::f64::consts::PI * 660.0 * t).sin()) as i16;
+        let sample_l = (16000.0 * gain * (2.0 * std::f64::consts::PI * 440.0 * t).sin()) as i16;
+        let sample_r = (14000.0 * gain * (2.0 * std::f64::consts::PI * 660.0 * t).sin()) as i16;
         file.write_all(&sample_l.to_le_bytes()).unwrap();
         file.write_all(&sample_r.to_le_bytes()).unwrap();
     }
@@ -345,7 +349,7 @@ async fn test_album_pipeline_publishes_complete_verified_set() {
     use mastering_core::album::{self, AlbumJob};
 
     let first = create_test_wav();
-    let second = create_test_wav();
+    let second = create_test_wav_with_gain(0.25);
     let output_dir = tempfile::tempdir().unwrap();
     let job = AlbumJob {
         input_paths: vec![first.path().to_path_buf(), second.path().to_path_buf()],
@@ -359,7 +363,7 @@ async fn test_album_pipeline_publishes_complete_verified_set() {
         no_limiter: false,
         preset: None,
         max_relative_offset_lu: 1.5,
-        track_offsets_lu: vec![0.0, 0.0],
+        track_offsets_lu: vec![0.25],
     };
 
     let result = album::run(&job, &Config::default()).await.unwrap();
@@ -368,7 +372,41 @@ async fn test_album_pipeline_publishes_complete_verified_set() {
         .tracks
         .iter()
         .all(|track| track.result.output_path.exists()));
-    assert!(result.report_path.exists());
+    let report: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&result.report_path).unwrap()).unwrap();
+    assert_eq!(report["schema_version"], 1);
+    assert_eq!(report["max_relative_offset_lu"], 1.5);
+    assert_eq!(report["loudness_warning_tolerance_lu"], 1.0);
+    assert_eq!(report["album_target_lufs"], -14.0);
+    let reported_tracks = report["tracks"].as_array().unwrap();
+    assert_eq!(reported_tracks.len(), 2);
+    let close = |actual: &serde_json::Value, expected: f64| {
+        assert!((actual.as_f64().unwrap() - expected).abs() < 1e-9);
+    };
+    let median = report["source_median_lufs"].as_f64().unwrap();
+    for (index, (reported, track)) in reported_tracks.iter().zip(&result.tracks).enumerate() {
+        let source = track.result.pre_analysis.as_ref().unwrap().lufs_integrated;
+        let delivered = track.result.post_analysis.as_ref().unwrap().lufs_integrated;
+        let retained = if index == 0 { 1.5 } else { -1.5 };
+        let adjustment = if index == 0 { 0.25 } else { 0.0 };
+        close(&reported["source_lufs"], source);
+        close(&reported["source_relative_offset_lu"], source - median);
+        close(&reported["retained_relative_offset_lu"], retained);
+        close(&reported["manual_track_adjustment_lu"], adjustment);
+        close(
+            &reported["assigned_target_lufs"],
+            -14.0 + retained + adjustment,
+        );
+        close(
+            &reported["assigned_target_lufs"],
+            track.assigned_target_lufs,
+        );
+        close(&reported["delivered_lufs"], delivered);
+        close(
+            &reported["target_deviation_lu"],
+            delivered - track.assigned_target_lufs,
+        );
+    }
     assert!(result.tracks.iter().all(|track| track.sha256.len() == 64));
     assert!(result
         .tracks

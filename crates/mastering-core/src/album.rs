@@ -190,13 +190,24 @@ pub async fn run(job: &AlbumJob, config: &Config) -> Result<AlbumResult> {
         "engine_version": env!("CARGO_PKG_VERSION"),
         "album_target_lufs": album_target_lufs,
         "source_median_lufs": source_median_lufs,
+        "max_relative_offset_lu": job.max_relative_offset_lu,
+        "loudness_warning_tolerance_lu": pipeline::LOUDNESS_WARNING_TOLERANCE_LU,
         "delivered_loudness_spread_lu": delivered_loudness_spread_lu,
         "tracks": tracks.iter().enumerate().map(|(index, track)| serde_json::json!({
             "order": index + 1,
             "input_path": track.input_path,
             "output_path": destinations[index],
+            "source_lufs": analyses[index].lufs_integrated,
+            "source_relative_offset_lu": analyses[index].lufs_integrated - source_median_lufs,
+            "retained_relative_offset_lu": retained_relative_offset(
+                &analyses[index], source_median_lufs, job.max_relative_offset_lu
+            ),
+            "manual_track_adjustment_lu": job.track_offsets_lu.get(index).copied().unwrap_or(0.0),
             "assigned_target_lufs": track.assigned_target_lufs,
             "delivered_lufs": track.result.post_analysis.as_ref().map(|analysis| analysis.lufs_integrated),
+            "target_deviation_lu": track.result.post_analysis.as_ref().map(|analysis| {
+                analysis.lufs_integrated - track.assigned_target_lufs
+            }),
             "true_peak_dbtp": track.result.post_analysis.as_ref().map(|analysis| analysis.true_peak_db),
             "sha256": track.sha256,
             "warnings": track.result.warnings,
@@ -276,10 +287,18 @@ fn derive_track_targets(
         .iter()
         .map(|analysis| {
             album_target_lufs
-                + (analysis.lufs_integrated - source_median_lufs)
-                    .clamp(-max_relative_offset_lu, max_relative_offset_lu)
+                + retained_relative_offset(analysis, source_median_lufs, max_relative_offset_lu)
         })
         .collect()
+}
+
+fn retained_relative_offset(
+    analysis: &AudioAnalysis,
+    source_median_lufs: f64,
+    max_relative_offset_lu: f64,
+) -> f64 {
+    (analysis.lufs_integrated - source_median_lufs)
+        .clamp(-max_relative_offset_lu, max_relative_offset_lu)
 }
 
 fn loudness_spread(values: &[f64]) -> f64 {
