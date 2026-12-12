@@ -5,7 +5,7 @@ import AVFoundation
 private let cyan = Color(red: 0.22, green: 0.74, blue: 0.89)
 private let violet = Color(red: 0.64, green: 0.57, blue: 0.98)
 private let panel = Color(red: 0.075, green: 0.10, blue: 0.17)
-private let background = Color(red: 0.025, green: 0.04, blue: 0.08)
+private let canvasColor = Color(red: 0.025, green: 0.04, blue: 0.08)
 
 @main
 struct AudioMasterRemoteApp: App {
@@ -222,7 +222,7 @@ struct WorkspaceView: View {
                         jobCard
                     }.padding(16)
                 }
-                .background(background)
+                .background(canvasColor)
                 .navigationTitle("AudioMaster")
                 .toolbar {
                     ToolbarItem(placement: .topBarTrailing) {
@@ -240,7 +240,7 @@ struct WorkspaceView: View {
                         jobCard
                     }.padding(16)
                 }
-                .background(background)
+                .background(canvasColor)
                 .navigationTitle("Master")
             }
             .tabItem { Label("Master", systemImage: "slider.horizontal.3") }.tag(1)
@@ -369,7 +369,7 @@ struct WorkspaceView: View {
             Text(label).font(.caption2).foregroundStyle(.secondary).lineLimit(1)
             Text(metric(before, suffix)).font(.subheadline.monospacedDigit()).foregroundStyle(cyan)
             if let after { Text("→ " + metric(after, suffix)).font(.caption.monospacedDigit()).foregroundStyle(.green) }
-        }.padding(10).frame(maxWidth: .infinity, alignment: .leading).background(background.opacity(0.65), in: RoundedRectangle(cornerRadius: 12))
+        }.padding(10).frame(maxWidth: .infinity, alignment: .leading).background(canvasColor.opacity(0.65), in: RoundedRectangle(cornerRadius: 12))
     }
     private func spectrum(_ analysis: Analysis) -> some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -388,18 +388,30 @@ struct WorkspaceView: View {
         }
     }
 
+    private func presetButton(name: String, target: Double) -> some View {
+        let fill = model.target == target ? cyan.opacity(0.17) : canvasColor
+        return Button {
+            model.target = target
+        } label: {
+            VStack {
+                Text(name).font(.caption.weight(.medium))
+                Text(metric(target, " LUFS")).font(.caption.monospacedDigit())
+            }
+            .padding(12)
+            .frame(maxWidth: .infinity)
+            .background(fill, in: RoundedRectangle(cornerRadius: 14))
+        }
+        .buttonStyle(.plain)
+    }
+
     private var masteringControls: some View {
         VStack(alignment: .leading, spacing: 18) {
             Text("Master \(model.tracks.count) tracks").font(.title2.bold())
             VStack(alignment: .leading, spacing: 12) {
                 Text("Preset & loudness").font(.headline)
                 LazyVGrid(columns: [GridItem(.adaptive(minimum: 105))]) {
-                    ForEach(presets, id: \.0) { preset in
-                        Button { model.target = preset.1 } label: {
-                            VStack { Text(preset.0).font(.caption.weight(.medium)); Text(metric(preset.1, " LUFS")).font(.caption.monospacedDigit()) }
-                                .padding(12).frame(maxWidth: .infinity)
-                                .background(model.target == preset.1 ? cyan.opacity(0.17) : background, in: RoundedRectangle(cornerRadius: 14))
-                        }.buttonStyle(.plain)
+                    ForEach(presets.indices, id: \.self) { index in
+                        presetButton(name: presets[index].0, target: presets[index].1)
                     }
                 }
                 HStack { Text("Target LUFS"); Spacer(); Text(metric(model.target, "")).font(.title3.monospacedDigit()).foregroundStyle(cyan) }
@@ -528,7 +540,7 @@ struct WorkspaceView: View {
             Section("AudioMaster Remote") {
                 Text("Based on AudioMaster by KEYHAN-A. Independent fork by cashfoundme. GPL-3.0-or-later.")
             }
-        }.scrollContentBackground(.hidden).background(background).navigationTitle("Mac connection")
+        }.scrollContentBackground(.hidden).background(canvasColor).navigationTitle("Mac connection")
     }
 }
 
