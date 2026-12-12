@@ -102,6 +102,53 @@ final class Workspace: ObservableObject {
     private var player: AVAudioPlayer?
     private var currentAudioURL: URL?
     private var sourcePositions: [URL: Double] = [:]
+    @Published private(set) var sourceMonitors: [UUID: SourceMonitor] = [:]
+
+    func monitor(for track: ImportedTrack) -> SourceMonitor { sourceMonitors[track.id] ?? SourceMonitor() }
+    func setMonitor(_ value: SourceMonitor, for track: ImportedTrack) {
+        sourceMonitors[track.id] = value
+        // Never change the gain of a level-matched comparison or an exported file.
+        if currentAudioURL == track.url && comparisonKey == nil {
+            player?.volume = value.audibleGain
+            player?.numberOfLoops = value.repeatTrack ? -1 : 0
+        }
+    }
+    func isPreviewTransport(_ track: ImportedTrack) -> Bool {
+        previewPlayer && preview?.trackID == track.id
+    }
+    func isComparisonTransport(_ track: ImportedTrack) -> Bool {
+        isPreviewTransport(track) || (!previewPlayer && fullComparisonTrack == track.id)
+    }
+    private func ownsTransport(_ track: ImportedTrack) -> Bool {
+        isComparisonTransport(track) || currentAudioURL == track.url
+    }
+    func transportPlaying(_ track: ImportedTrack) -> Bool {
+        ownsTransport(track) && player?.isPlaying == true
+    }
+    func transportURL(_ track: ImportedTrack) -> URL {
+        isPreviewTransport(track) ? preview?.original ?? track.url : track.url
+    }
+    func transportTitle(_ track: ImportedTrack) -> String {
+        if isPreviewTransport(track) { return "30s preview · " + previewSide }
+        if isComparisonTransport(track) { return "Full A/B · " + previewSide }
+        return "Original mix"
+    }
+    func transportPosition(_ track: ImportedTrack) -> Double {
+        isPreviewTransport(track) ? previewPosition : sourcePosition(track)
+    }
+    func seekTransport(_ track: ImportedTrack, to time: Double) {
+        if isPreviewTransport(track) { seekPreview(time) }
+        else { seekSource(track, to: time) }
+    }
+    func toggleTransport(_ track: ImportedTrack) {
+        if ownsTransport(track), let player {
+            if player.isPlaying { player.pause(); playing = false }
+            else {
+                if player.duration - player.currentTime < 0.01 { player.currentTime = 0 }
+                playing = player.play()
+            }
+        } else { playOriginal(track) }
+    }
     func sourcePosition(_ track: ImportedTrack) -> Double {
         if !previewPlayer && (currentAudioURL == track.url || fullComparisonTrack == track.id) {
             return player?.currentTime ?? 0
@@ -109,13 +156,16 @@ final class Workspace: ObservableObject {
         return sourcePositions[track.url] ?? 0
     }
     func seekSource(_ track: ImportedTrack, to time: Double) {
-        sourcePositions[track.url] = time
+        guard time.isFinite else { return }
+        sourcePositions[track.url] = max(0, time)
         if !previewPlayer && (currentAudioURL == track.url || fullComparisonTrack == track.id), let player {
             player.currentTime = min(max(0, time), player.duration)
         }
     }
     func playOriginal(_ track: ImportedTrack) {
-        play(track.url, position: sourcePosition(track))
+        let settings = monitor(for: track)
+        play(track.url, volume: settings.audibleGain, position: sourcePosition(track))
+        player?.numberOfLoops = settings.repeatTrack ? -1 : 0
     }
     func stopSource(_ track: ImportedTrack) {
         stopPlaying()
@@ -218,7 +268,7 @@ final class Workspace: ObservableObject {
     }
     var diagnostics: String {
         let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.2.2"
-        let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "3"
+        let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "4"
         let checkTime = checkedAt.map { ISO8601DateFormatter().string(from: $0) } ?? "Never"
         let transport = URLComponents(string: address)?.scheme == "https" ? "HTTPS" : (address.isEmpty ? "Not set" : "HTTP (private LAN/VPN)")
         let currentJob = status.flatMap { ["uploading", "queued", "running", "complete", "failed", "cancelled"].contains($0.state) ? $0.state : "Unknown" } ?? "Idle"
@@ -292,7 +342,7 @@ final class Workspace: ObservableObject {
     func deleteTracks(at offsets: IndexSet) {
         guard !locked else { return }
         stopPlaying()
-        for i in offsets { sourcePositions.removeValue(forKey: tracks[i].url); try? FileManager.default.removeItem(at: tracks[i].url.deletingLastPathComponent()) }
+        for i in offsets { sourcePositions.removeValue(forKey: tracks[i].url); sourceMonitors.removeValue(forKey: tracks[i].id); try? FileManager.default.removeItem(at: tracks[i].url.deletingLastPathComponent()) }
         tracks.remove(atOffsets: offsets)
         if let preview, !tracks.contains(where: { $0.id == preview.trackID }) { clearPreview() }
         if !tracks.contains(where: { $0.id == selected }) { selected = tracks.first?.id }
@@ -314,7 +364,12 @@ final class Workspace: ObservableObject {
         stopPlaying()
         if !renderPreview {
             completedMasterJob = nil
-            results = []
+            // Keep source measurements visible while mastering, but discard the
+            // previous delivery results and never present them as a new master.
+            results = analyze ? [] : results.map {
+                TrackResult(index: $0.index, name: $0.name, source: $0.source, delivered: nil,
+                            warnings: [], assigned_target_lufs: nil, output_id: nil, output_name: nil)
+            }
             report = nil
             exports = [:]
         } else { clearPreview() }
@@ -610,7 +665,7 @@ private struct AudioDocumentPicker: UIViewControllerRepresentable {
 }
 
 private enum WorkspaceSheet: String, Identifiable {
-    case settings, tracks, reference
+    case settings, tracks, reference, trackInfo
     var id: String { rawValue }
 }
 
@@ -619,7 +674,7 @@ struct WorkspaceView: View {
     @State private var activeSheet: WorkspaceSheet?
     @State private var tab = 0
     @State private var clearJob = false
-    @State private var showSuccess = false
+    @State private var stage: StudioStage = .analyze
     @State private var showIntroduction = false
     @AppStorage("hasSeenIntroduction") private var seenIntroduction = false
     @State private var healthTab = false
@@ -629,47 +684,31 @@ struct WorkspaceView: View {
     var body: some View {
         TabView(selection: $tab) {
             NavigationStack {
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 18) {
-                        if showSuccess && model.completedMasterJob != nil {
-                            successPage
-                        } else {
-                            if model.tracks.isEmpty { emptyState } else { hero; trackList; analysisCard }
-                            jobCard
+                studioScreen(stage, visibleTab: 0)
+                    .navigationTitle(stage == .complete && model.completedMasterJob != nil ? "Results" : model.tracks.isEmpty ? "" : "AudioMaster")
+                    .toolbar {
+                        ToolbarItem(placement: .topBarLeading) {
+                            Button { activeSheet = .settings } label: { Image(systemName: "gearshape") }.accessibilityLabel("Settings")
                         }
-                    }.padding(16)
-                }
-                .id(showSuccess && model.completedMasterJob != nil)
-                .background(StudioGrid())
-                .navigationTitle(showSuccess && model.completedMasterJob != nil ? "Results" : model.tracks.isEmpty ? "" : "AudioMaster")
-                .toolbar {
-                    ToolbarItem(placement: .topBarLeading) {
-                        Button { activeSheet = .settings } label: { Image(systemName: "gearshape") }.accessibilityLabel("Settings")
+                        ToolbarItem(placement: .topBarTrailing) {
+                            Button { activeSheet = .tracks } label: { Image(systemName: "plus") }
+                                .disabled(model.locked).accessibilityLabel("Import songs")
+                        }
                     }
-                    ToolbarItem(placement: .topBarTrailing) {
-                        Button { activeSheet = .tracks } label: { Image(systemName: "plus") }
-                            .disabled(model.locked)
-                            .accessibilityLabel("Import songs")
-                    }
-                }
             }
             .tabItem { Label("Workspace", systemImage: "waveform") }.tag(0)
+            // Keep the existing Master tab as a shortcut to the very same studio
+            // controls. Completion always returns to the Workspace results phase.
             NavigationStack {
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 18) {
-                        masteringControls
-                        jobCard
-                    }.padding(16)
-                }
-                .background(canvasColor)
-                .navigationTitle("Master")
+                studioScreen(.master, visibleTab: 1)
+                    .navigationTitle("Master")
             }
             .tabItem { Label("Master", systemImage: "slider.horizontal.3") }.tag(1)
             NavigationStack { DeviceSetupView(model: model, health: $healthTab) }
             .tabItem { Label("Mac", systemImage: "desktopcomputer") }.tag(2)
         }
         .onChange(of: model.completedMasterJob) { _, id in
-            showSuccess = id != nil
+            stage = stage.afterMasterCompletion(id != nil)
             if id != nil { tab = 0 }
         }
         .task { await model.reconnect(); if !seenIntroduction { showIntroduction = true } }
@@ -680,6 +719,11 @@ struct WorkspaceView: View {
                     settings.toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { activeSheet = nil } } }
                 }
                 .presentationDragIndicator(.visible)
+            case .trackInfo:
+                if let track = model.tracks.first(where: { $0.id == model.selected }) {
+                    TrackInformation(track: track, metadata: model.selectedResult?.source?.metadata)
+                        .presentationDetents([.medium, .large]).presentationDragIndicator(.visible)
+                }
             case .tracks, .reference:
                 AudioDocumentPicker(multiple: sheet == .tracks) { urls in
                     // Deliver the selection from the delegate, not from sheet dismissal.
@@ -708,19 +752,139 @@ struct WorkspaceView: View {
         } message: { Text(model.error ?? "") }
     }
 
-    private var hero: some View {
-        HStack {
-            VStack(alignment: .leading, spacing: 5) {
-                Text("Precision mastering").font(.headline)
-                Label(model.connected ? "Mac connected" : "Pair your Mac", systemImage: model.connected ? "checkmark.circle.fill" : "desktopcomputer")
-                    .foregroundStyle(model.connected ? Color.green : Color.secondary).font(.caption)
-            }
-            Spacer()
-            Button { tab = 2 } label: { Image(systemName: "desktopcomputer").font(.title2).padding(10) }
-                .accessibilityLabel("Mac connection")
-                .glassEffect(.regular.interactive())
+    private func navigate(_ next: StudioStage) {
+        if next == .complete && model.completedMasterJob == nil { return }
+        stage = next
+        tab = 0
+    }
+
+    private func studioScreen(_ phase: StudioStage, visibleTab: Int) -> some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 16) {
+                if model.tracks.isEmpty {
+                    emptyState
+                    jobCard
+                } else {
+                    phaseSelector(phase)
+                    if phase == .complete && model.completedMasterJob != nil {
+                        successPage
+                    } else {
+                        studioHeader
+                        trackList
+                        if let track = model.tracks.first(where: { $0.id == model.selected }) {
+                            monitorLane(track)
+                        }
+                        if phase == .master {
+                            masteringControls
+                        } else {
+                            analysisActions
+                            analysisCard
+                        }
+                        jobCard
+                    }
+                }
+            }.padding(16)
         }
-        .padding(16).background(panel, in: RoundedRectangle(cornerRadius: 22))
+        .id(phase)
+        .background(StudioGrid())
+        .safeAreaInset(edge: .bottom, spacing: 0) {
+            if phase != .complete,
+               let track = model.tracks.first(where: { $0.id == model.selected }) {
+                // Only the visible studio owns the waveform decoder.
+                if tab == visibleTab {
+                    StudioPlaybackDock(model: model, track: track).id(track.id)
+                }
+            }
+        }
+    }
+
+    private func phaseSelector(_ phase: StudioStage) -> some View {
+        HStack(spacing: 7) {
+            ForEach(StudioStage.allCases, id: \.self) { item in
+                Button { navigate(item) } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: item == .analyze ? "chart.bar.xaxis" : item == .master ? "slider.horizontal.3" : "checkmark.circle")
+                        Text(item.rawValue).font(.caption.weight(.semibold))
+                    }.frame(maxWidth: .infinity).padding(.vertical, 10)
+                        .foregroundStyle(phase == item ? cyan : Color.secondary)
+                        .background(phase == item ? cyan.opacity(0.12) : Color.clear, in: Capsule())
+                }.buttonStyle(.plain)
+                    .disabled(item == .complete && model.completedMasterJob == nil)
+                    .accessibilityAddTraits(phase == item ? .isSelected : [])
+            }
+        }.padding(4).glassEffect(.regular, in: Capsule())
+    }
+
+    private var studioHeader: some View {
+        HStack(spacing: 12) {
+            Image(systemName: "waveform")
+                .font(.title2).foregroundStyle(cyan)
+                .frame(width: 50, height: 50)
+                .background(cyan.opacity(0.10), in: RoundedRectangle(cornerRadius: 14))
+            VStack(alignment: .leading, spacing: 5) {
+                Text(model.tracks.first(where: { $0.id == model.selected })?.name ?? "Select a track")
+                    .font(.headline).lineLimit(2)
+                Label(model.connected ? "Mac connected" : "Connect to Mac", systemImage: model.connected ? "checkmark.circle.fill" : "desktopcomputer")
+                    .font(.caption).foregroundStyle(model.connected ? Color.green : Color.secondary)
+            }
+            Spacer(minLength: 0)
+            Menu {
+                if let track = model.tracks.first(where: { $0.id == model.selected }) {
+                    Button("File info", systemImage: "info.circle") { activeSheet = .trackInfo }
+                    ShareLink(item: track.url) { Label("Share original", systemImage: "square.and.arrow.up") }
+                    Toggle("Repeat original", isOn: Binding(get: { model.monitor(for: track).repeatTrack }, set: { enabled in
+                        var value = model.monitor(for: track); value.repeatTrack = enabled; model.setMonitor(value, for: track)
+                    }))
+                }
+                Button("Mac connection", systemImage: "desktopcomputer") { tab = 2 }
+            } label: {
+                Image(systemName: "ellipsis").font(.title3).padding(11)
+                    .glassEffect(.regular.interactive(), in: Circle())
+            }.accessibilityLabel("Track options")
+        }
+    }
+
+    private func monitorLane(_ track: ImportedTrack) -> some View {
+        let monitor = model.monitor(for: track)
+        return VStack(alignment: .leading, spacing: 9) {
+            HStack {
+                Text("Mix monitor").font(.headline)
+                Spacer()
+                Text("STEREO MIX").font(.caption.weight(.semibold)).foregroundStyle(cyan)
+            }
+            HStack(spacing: 12) {
+                Button {
+                    var updated = monitor; updated.muted.toggle(); model.setMonitor(updated, for: track)
+                } label: {
+                    Image(systemName: monitor.muted ? "speaker.slash.fill" : "speaker.wave.2.fill")
+                        .frame(width: 30).foregroundStyle(monitor.muted ? Color.secondary : cyan)
+                }.buttonStyle(.plain).accessibilityLabel(monitor.muted ? "Unmute original" : "Mute original")
+                Slider(value: Binding(get: { model.monitor(for: track).gain }, set: { gain in
+                    var updated = model.monitor(for: track); updated.gain = gain; model.setMonitor(updated, for: track)
+                }), in: 0...1).accessibilityLabel("Original mix monitoring volume")
+                Text("\(Int(monitor.gain * 100))%").font(.caption.monospacedDigit()).foregroundStyle(.secondary).frame(width: 44, alignment: .trailing)
+            }.disabled(model.isComparisonTransport(track))
+            Text(model.isComparisonTransport(track) ? "Level-matched A/B is active. Monitoring controls do not change comparison gain." : "Original playback only · does not change the master or exported audio.")
+                .font(.caption).foregroundStyle(.secondary)
+        }.padding(14).overlay { RoundedRectangle(cornerRadius: 18).strokeBorder(.white.opacity(0.12)) }
+    }
+
+    private var analysisActions: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Label("Analyze", systemImage: "chart.bar.xaxis").font(.headline)
+                Spacer()
+                let count = model.results.filter { $0.source != nil }.count
+                Text("\(count) / \(model.tracks.count) analyzed").font(.caption).foregroundStyle(.secondary)
+            }
+            HStack {
+                Button { model.start(analyze: true) } label: { Label("Analyze All", systemImage: "chart.bar.xaxis") }
+                    .buttonStyle(.borderedProminent).disabled(model.locked || !model.connected)
+                Button { navigate(.master) } label: { Label("Master", systemImage: "arrow.right") }
+                    .buttonStyle(.bordered)
+                Spacer(minLength: 0)
+            }
+        }
     }
 
     private func feature(_ label: String, available: Bool?) -> some View {
@@ -781,10 +945,6 @@ struct WorkspaceView: View {
                 }.padding(.vertical, 2)
             }
             HStack {
-                Button { model.start(analyze: true) } label: { Label("Analyze All", systemImage: "chart.bar.xaxis") }
-                    .buttonStyle(.borderedProminent).disabled(model.locked || !model.connected)
-                Button { tab = 1 } label: { Label("Master All", systemImage: "waveform.path") }
-                    .buttonStyle(.borderedProminent).tint(.green)
                 Spacer()
                 Button("Clear", role: .destructive) { clearFiles = true }.font(.caption).disabled(model.locked)
                 Text("\(model.tracks.count) tracks").font(.caption).foregroundStyle(.secondary)
@@ -818,18 +978,7 @@ struct WorkspaceView: View {
 
     private var analysisCard: some View {
         VStack(alignment: .leading, spacing: 14) {
-            HStack {
-                Text("Track analysis").font(.headline)
-                Spacer()
-                if let track = model.tracks.first(where: { $0.id == model.selected }) {
-                    Button { model.playOriginal(track) } label: { Image(systemName: "play.circle") }.accessibilityLabel("Play original")
-                    Button { model.stopSource(track) } label: { Image(systemName: "stop.circle") }.accessibilityLabel("Stop playback")
-                }
-            }
-            if let track = model.tracks.first(where: { $0.id == model.selected }) {
-                WaveformOverview(url: track.url, position: { model.sourcePosition(track) }, seek: { model.seekSource(track, to: $0) })
-                    .id(track.id)
-            }
+            Text("Track analysis").font(.headline)
             previewCard
             if let result = model.selectedResult, let source = result.source {
                 Text(result.name).font(.caption).foregroundStyle(.secondary)
@@ -1063,7 +1212,7 @@ struct WorkspaceView: View {
                     Button("Resume status") { model.resume() }
                 }
                 if model.completedMasterJob != nil {
-                    Button("View completed masters", systemImage: "checkmark.circle") { showSuccess = true; tab = 0 }
+                    Button("View completed masters", systemImage: "checkmark.circle") { navigate(.complete) }
                 } else {
                     deliveryContent
                 }
@@ -1084,7 +1233,7 @@ struct WorkspaceView: View {
                 Image(systemName: "checkmark.circle.fill").font(.system(size: 58)).foregroundStyle(.green)
                 Text(model.report != nil ? "Album complete" : "Mastering complete").font(.title.bold())
                 Text("\(model.results.filter { $0.output_id != nil }.count) mastered files").font(.subheadline).foregroundStyle(.secondary)
-                Button("Back to track analysis", systemImage: "waveform") { showSuccess = false }
+                Button("Back to track analysis", systemImage: "waveform") { navigate(.analyze) }
                     .buttonStyle(.bordered)
             }.frame(maxWidth: .infinity).padding(.vertical, 24)
             VStack(alignment: .leading, spacing: 14) {
@@ -1153,6 +1302,8 @@ struct WaveformOverview: View {
     let url: URL
     let position: () -> Double
     let seek: (Double) -> Void
+    var height: CGFloat = 144
+    var onDuration: (Double) -> Void = { _ in }
     @State private var envelope: WaveformEnvelope?
     @State private var failed = false
     @State private var scrubTime: Double?
@@ -1173,7 +1324,8 @@ struct WaveformOverview: View {
                                     var bar = Path()
                                     bar.move(to: CGPoint(x: px, y: (size.height - height) / 2))
                                     bar.addLine(to: CGPoint(x: px, y: (size.height + height) / 2))
-                                    context.stroke(bar, with: .color(px <= x ? cyan : cyan.opacity(0.52)), lineWidth: 0.9)
+                                    let color = bin.peak >= 1 ? Color.orange : cyan
+                                    context.stroke(bar, with: .color(px <= x ? color : color.opacity(0.48)), lineWidth: 0.9)
                                 }
                             }
                             Rectangle().fill(.white).frame(width: 2).offset(x: min(max(0, x), max(0, geo.size.width - 2)))
@@ -1197,7 +1349,7 @@ struct WaveformOverview: View {
                             scrubTime = t
                             seek(t)
                         }.onEnded { _ in scrubTime = nil })
-                    }.frame(height: 144)
+                    }.frame(height: height)
                     .accessibilityLabel("Source waveform")
                     .accessibilityValue(WaveformEnvelope.timestamp(time))
                     .accessibilityAdjustableAction { direction in
@@ -1210,22 +1362,22 @@ struct WaveformOverview: View {
                     HStack {
                         Text(WaveformEnvelope.timestamp(time)).foregroundStyle(cyan)
                         Spacer()
-                        Text(WaveformEnvelope.timestamp(envelope.duration)).foregroundStyle(.secondary)
+                        Text("−" + WaveformEnvelope.timestamp(max(0, envelope.duration - time))).foregroundStyle(.secondary)
                     }.font(.caption.monospacedDigit())
                 }
                 Text("Drag to seek · segment peak & RMS in dBFS").font(.caption).foregroundStyle(.secondary)
             } else if failed {
                 Text("Waveform unavailable for this audio file.").font(.caption).foregroundStyle(.secondary)
             } else {
-                ProgressView("Reading waveform…").font(.caption).frame(maxWidth: .infinity, minHeight: 80)
+                ProgressView("Reading waveform…").font(.caption).frame(maxWidth: .infinity, minHeight: height)
             }
         }.task(id: url) {
-            envelope = nil; failed = false; scrubTime = nil
+            envelope = nil; failed = false; scrubTime = nil; onDuration(0)
             let input = url
             let worker = Task.detached(priority: .utility) { try WaveformEnvelope.read(input) }
             do {
                 let value = try await withTaskCancellationHandler(operation: { try await worker.value }, onCancel: { worker.cancel() })
-                if !Task.isCancelled { envelope = value }
+                if !Task.isCancelled { envelope = value; onDuration(value.duration) }
             } catch {
                 if !Task.isCancelled { failed = true }
             }
@@ -1233,6 +1385,89 @@ struct WaveformOverview: View {
     }
     private func level(_ value: Double?) -> String {
         value.map { String(format: "%.1f", $0) } ?? "−∞"
+    }
+}
+
+/// A persistent, reusable transport, independent of analysis and mastering panels.
+private struct StudioPlaybackDock: View {
+    @ObservedObject var model: Workspace
+    let track: ImportedTrack
+    @State private var duration = 0.0
+
+    var body: some View {
+        VStack(spacing: 6) {
+            HStack {
+                Label(model.transportTitle(track), systemImage: "waveform").font(.caption.weight(.semibold)).foregroundStyle(cyan)
+                Spacer()
+                Text(track.name).font(.caption).lineLimit(1).foregroundStyle(.secondary)
+            }
+            WaveformOverview(url: model.transportURL(track), position: { model.transportPosition(track) },
+                             seek: { model.seekTransport(track, to: $0) }, height: 66,
+                             onDuration: { duration = $0 })
+            TimelineView(.periodic(from: .now, by: 0.2)) { _ in
+                HStack(spacing: 26) {
+                    Button {
+                        var value = model.monitor(for: track); value.repeatTrack.toggle(); model.setMonitor(value, for: track)
+                    } label: {
+                        Image(systemName: "repeat").foregroundStyle(model.monitor(for: track).repeatTrack ? cyan : Color.secondary)
+                    }.disabled(model.isComparisonTransport(track))
+                        .accessibilityLabel(model.monitor(for: track).repeatTrack ? "Disable repeat original" : "Repeat original")
+                    Button { skip(-10) } label: { Image(systemName: "gobackward.10") }
+                        .disabled(duration <= 0).accessibilityLabel("Back ten seconds")
+                    Button { model.toggleTransport(track) } label: {
+                        Image(systemName: model.transportPlaying(track) ? "pause.fill" : "play.fill")
+                            .font(.title2).frame(width: 52, height: 44)
+                            .glassEffect(.regular.tint(cyan.opacity(0.2)).interactive(), in: Capsule())
+                    }.accessibilityLabel(model.transportPlaying(track) ? "Pause" : "Play")
+                    Button { skip(10) } label: { Image(systemName: "goforward.10") }
+                        .disabled(duration <= 0).accessibilityLabel("Forward ten seconds")
+                    Button {
+                        model.seekTransport(track, to: 0)
+                    } label: { Image(systemName: "backward.end") }
+                        .disabled(duration <= 0).accessibilityLabel("Return to start")
+                }.font(.title3).buttonStyle(.plain).foregroundStyle(cyan)
+                    .frame(maxWidth: .infinity)
+            }
+        }.padding(.horizontal, 14).padding(.vertical, 10)
+            .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 25))
+            .padding(.horizontal, 10).padding(.bottom, 5)
+    }
+    private func skip(_ delta: Double) {
+        model.seekTransport(track, to: StudioTransport.clampedTime(model.transportPosition(track) + delta, duration: duration))
+    }
+}
+
+private struct TrackInformation: View {
+    let track: ImportedTrack
+    let metadata: Metadata?
+    @State private var local: Metadata?
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Section("File") {
+                    Text(track.name).font(.headline)
+                    if let info = metadata ?? local {
+                        LabeledContent("Format", value: info.format.uppercased())
+                        LabeledContent("Duration", value: WaveformEnvelope.timestamp(info.duration_secs))
+                        LabeledContent("Sample rate", value: "\(info.sample_rate) Hz")
+                        LabeledContent("Channels", value: "\(info.channels)")
+                        if let depth = info.bit_depth { LabeledContent("Bit depth", value: "\(depth)-bit") }
+                    } else { Text("Audio metadata unavailable").foregroundStyle(.secondary) }
+                }
+                Section { ShareLink(item: track.url) { Label("Share original", systemImage: "square.and.arrow.up") } }
+            }.navigationTitle("Track info").navigationBarTitleDisplayMode(.inline)
+        }.task(id: track.id) {
+            if metadata == nil {
+                let url = track.url
+                local = await Task.detached(priority: .utility) { () -> Metadata? in
+                    guard let audio = try? AVAudioFile(forReading: url), audio.processingFormat.sampleRate > 0 else { return nil }
+                    return Metadata(sample_rate: Int(audio.processingFormat.sampleRate), channels: Int(audio.processingFormat.channelCount),
+                                    duration_secs: Double(audio.length) / audio.processingFormat.sampleRate,
+                                    bit_depth: nil, format: url.pathExtension.uppercased())
+                }.value
+            }
+        }
     }
 }
 

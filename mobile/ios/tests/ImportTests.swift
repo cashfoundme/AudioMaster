@@ -72,6 +72,21 @@ struct ImportTests {
         try require(AnalysisPresentation.completedMaster(state: "complete", outputCount: 2), "Album completion")
         try require(!AnalysisPresentation.completedMaster(state: "complete", outputCount: 0), "Analysis must not navigate to mastering results")
         try require(!AnalysisPresentation.completedMaster(state: "failed", outputCount: 1), "Partial failure must not navigate to success")
+        try require(StudioStage.analyze.afterMasterCompletion(false) == .analyze, "Analysis stays in studio")
+        try require(StudioStage.master.afterMasterCompletion(false) == .master, "Preview or failed render stays in mastering")
+        try require(StudioStage.master.afterMasterCompletion(true) == .complete, "Master delivery advances to results")
+        try require(StudioStage.complete.afterMasterCompletion(false) == .analyze, "New project resets completed stage")
+        var monitor = SourceMonitor(gain: 0.4)
+        try require(abs(monitor.audibleGain - 0.4) < 0.001, "Monitor level")
+        monitor.muted = true
+        try require(monitor.audibleGain == 0 && monitor.gain == 0.4, "Mute retains gain")
+        monitor.muted = false
+        try require(abs(monitor.audibleGain - 0.4) < 0.001, "Unmute restores gain")
+        try require(SourceMonitor(gain: 2).audibleGain == 1, "Monitor never boosts source")
+        try require(StudioTransport.clampedTime(-10, duration: 30) == 0, "Skip clamps to start")
+        try require(StudioTransport.clampedTime(31, duration: 30) == 30, "Skip clamps to end")
+        try require(StudioTransport.clampedTime(.nan, duration: 30) == 0, "Non-finite seek rejected")
+        print("Studio phase and monitor tests passed.")
         print("Analysis presentation tests passed: measured waveform, scrub bounds, interpretations, completion routing.")
         print("Import and preview tests passed: ordered M4A/FLAC, source preservation, duplicates, atomic failures, limits and empty selections.")
     }

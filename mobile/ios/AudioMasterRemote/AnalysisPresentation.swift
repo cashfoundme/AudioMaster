@@ -109,3 +109,30 @@ struct WaveformEnvelope: Sendable {
         return WaveformEnvelope(bins: bins, duration: Double(length) / rate, sampleRate: rate, channels: channels)
     }
 }
+
+/// Stable phases for the Workspace; preview/analysis completion is not delivery.
+enum StudioStage: String, CaseIterable, Hashable {
+    case analyze = "Analyze"
+    case master = "Master"
+    case complete = "Complete"
+
+    func afterMasterCompletion(_ hasCompletedMaster: Bool) -> StudioStage {
+        if hasCompletedMaster { return .complete }
+        return self == .complete ? .analyze : self
+    }
+}
+
+/// Audition-only gain, independent of mastering and level-matched comparison.
+struct SourceMonitor: Equatable {
+    var gain: Double = 1
+    var muted = false
+    var repeatTrack = false
+    var audibleGain: Float { muted ? 0 : Float(min(1, max(0, gain.isFinite ? gain : 1))) }
+}
+
+enum StudioTransport {
+    static func clampedTime(_ time: Double, duration: Double) -> Double {
+        guard time.isFinite, duration.isFinite, duration > 0 else { return 0 }
+        return min(duration, max(0, time))
+    }
+}
