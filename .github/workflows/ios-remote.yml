@@ -1,0 +1,25 @@
+name: AudioMaster Remote iOS prototype
+on:
+  push:
+    branches: [feat/ios-remote-mastering]
+    paths: ['mobile/**', '.github/workflows/ios-remote.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build-unsigned-ipa:
+    runs-on: macos-26
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - name: Confirm Xcode and iOS SDK
+        run: |
+          xcodebuild -version
+          xcodebuild -showsdks
+      - name: Build unsigned IPA
+        run: bash mobile/ios/build-ipa.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: AudioMasterRemote-unsigned
+          path: mobile/ios/dist/AudioMasterRemote-unsigned.ipa
+          if-no-files-found: error

@@ -1,0 +1,148 @@
+"""HTTP contract tests with a deterministic CLI stub; opt-in real pipeline test."""
+import json
+import os
+import sys
+import tempfile
+import threading
+import time
+import unittest
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+from server import Bridge, Handler, Server, validate, APIError
+
+TOKEN = "test-pairing-token-123456789"
+STUB = """
+import json, pathlib, sys
+a = sys.argv[1:]
+def analysis():
+    return {"metadata": {"path": "/private/location", "sample_rate": 44100, "channels": 2, "duration_secs": 2, "format": "WAV"}, "lufs_integrated": -14.0, "true_peak_db": -1.0, "frequency_bands": {}, "clipped_samples": 0}
+if a[0] == "analyze":
+    print(json.dumps(analysis()))
+elif a[0] == "master":
+    out = pathlib.Path(a[a.index("--output")+1])
+    out.write_bytes(b"mastered")
+    print(json.dumps({"pre_analysis": analysis(), "post_analysis": analysis(), "warnings": []}))
+elif a[0] == "album":
+    out = pathlib.Path(a[a.index("--output-directory")+1])
+    inputs = a[1:a.index("--output-directory")]
+    tracks = []
+    offsets = next(x for x in a if x.startswith("--track-offsets-lu=")).split("=")[1].split(",")
+    for i, v in enumerate(inputs):
+        fmt = next(x for x in a if x.startswith("--format=")).split("=")[1]
+        target = out / (pathlib.Path(v).stem + "_mastered." + fmt)
+        target.write_bytes(b"mastered")
+        tracks.append({"input_path": v, "output_path": str(target), "order": i + 1, "assigned_target_lufs": -14.0 + float(offsets[i]), "delivered_lufs": -14.0, "warnings": []})
+    (out / "audiomaster-album-report.json").write_text(json.dumps({"album_target_lufs": -14.0, "source_median_lufs": -18.0, "delivered_loudness_spread_lu": 0, "tracks": tracks}))
+else:
+    sys.exit(2)
+"""
+
+
+class ContractTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        root = Path(self.tmp.name)
+        cli = root / "stub"
+        cli.write_text("#!" + sys.executable + "\n" + STUB)
+        cli.chmod(0o700)
+        self.bridge = Bridge(cli, root, TOKEN)
+        self.server = Server(("127.0.0.1", 0), Handler)
+        self.server.bridge = self.bridge
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+        self.base = f"http://127.0.0.1:{self.server.server_port}/v1"
+
+    def tearDown(self):
+        self.server.shutdown()
+        self.server.server_close()
+        self.thread.join()
+        self.tmp.cleanup()
+
+    def request(self, route, method="GET", data=None, token=TOKEN, raw=False):
+        if isinstance(data, dict):
+            data = json.dumps(data).encode()
+        req = urllib.request.Request(self.base + route, method=method, data=data, headers={"Authorization": "Bearer " + token})
+        with urllib.request.urlopen(req, timeout=10) as response:
+            result = response.read()
+            return result if raw else json.loads(result)
+
+    def rejected(self, code, *args, **kwargs):
+        with self.assertRaises(urllib.error.HTTPError) as e:
+            self.request(*args, **kwargs)
+        self.assertEqual(e.exception.code, code)
+
+    def create(self, **kwargs):
+        body = {"tracks": ["song.wav"], "mode": "batch", **kwargs}
+        return self.request("/jobs", "POST", body)["id"]
+
+    def wait(self, job):
+        for _ in range(100):
+            value = self.request(f"/jobs/{job}")
+            if value["state"] in ("complete", "failed", "cancelled"):
+                return value
+            time.sleep(0.05)
+        self.fail("Job timed out")
+
+    def test_auth_and_validation(self):
+        self.rejected(401, "/health", token="bad")
+        self.assertEqual(self.request("/health")["api"], 1)
+        for body in [
+            {"tracks": ["../a.wav"], "mode": "batch"},
+            {"tracks": ["a.wav"], "mode": "album"},
+            {"tracks": ["a.wav"], "mode": "batch", "backend": "matchering"},
+            {"tracks": ["a.wav"], "mode": "batch", "target_lufs": -30},
+            {"tracks": ["a.wav"], "mode": "batch", "offsets": [True]},
+            {"tracks": ["a.wav"], "mode": "batch", "format": ["wav"]},
+        ]:
+            self.rejected(400, "/jobs", "POST", body)
+
+    def test_single_job(self):
+        job = self.create()
+        self.rejected(409, f"/jobs/{job}/start", "POST", b"")
+        self.rejected(404, f"/jobs/{job}/files/0", raw=True)
+        self.request(f"/jobs/{job}/inputs/0", "PUT", b"audio")
+        self.rejected(409, f"/jobs/{job}/inputs/0", "PUT", b"replace")
+        self.request(f"/jobs/{job}/start", "POST", b"")
+        final = self.wait(job)
+        self.assertEqual(final["state"], "complete")
+        self.assertEqual(final["results"][0]["delivered"]["lufs_integrated"], -14)
+        self.assertNotIn("path", final["results"][0]["source"]["metadata"])
+        self.assertEqual(self.request(f"/jobs/{job}/files/0", raw=True), b"mastered")
+        self.request(f"/jobs/{job}", "DELETE")
+        self.rejected(404, f"/jobs/{job}")
+
+    def test_album_offsets_and_duplicate_names(self):
+        job = self.create(mode="album", tracks=["same.wav", "same.wav"], offsets=[-0.5, 0.75], format="aac")
+        for i in range(2):
+            self.request(f"/jobs/{job}/inputs/{i}", "PUT", b"audio")
+        self.request(f"/jobs/{job}/start", "POST", b"")
+        final = self.wait(job)
+        self.assertEqual(final["state"], "complete")
+        self.assertEqual([x["assigned_target_lufs"] for x in final["results"]], [-14.5, -13.25])
+        self.assertEqual(final["report"]["tracks"][0]["input_path"], "same.wav")
+        self.assertEqual(self.request(f"/jobs/{job}/files/1", raw=True), b"mastered")
+        self.assertEqual(json.loads(self.request(f"/jobs/{job}/files/report", raw=True)), final["report"])
+
+    def test_cancel_and_reference_upload(self):
+        job = self.create(reference="ref.wav", backend="matchering")
+        self.request(f"/jobs/{job}/inputs/0", "PUT", b"audio")
+        self.rejected(409, f"/jobs/{job}/start", "POST", b"")
+        result = self.request(f"/jobs/{job}/cancel", "POST", b"")
+        self.assertEqual(result["state"], "cancelled")
+        self.rejected(409, f"/jobs/{job}/inputs/1", "PUT", b"ref")
+        self.request(f"/jobs/{job}", "DELETE")
+
+    def test_analyze_only(self):
+        job = self.create(mode="analyze")
+        self.request(f"/jobs/{job}/inputs/0", "PUT", b"audio")
+        self.request(f"/jobs/{job}/start", "POST", b"")
+        final = self.wait(job)
+        self.assertEqual(final["state"], "complete")
+        self.assertIsNone(final["results"][0]["delivered"])
+        self.rejected(404, f"/jobs/{job}/files/0", raw=True)
+
+
+if __name__ == "__main__":
+    unittest.main()

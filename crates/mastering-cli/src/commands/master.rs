@@ -52,6 +52,10 @@ pub struct MasterArgs {
     #[arg(long)]
     pub dry_run: bool,
 
+    /// Emit the mastering result as JSON for a client application
+    #[arg(long)]
+    pub json: bool,
+
     /// Replace an existing output file after explicit command-line authorization
     #[arg(long)]
     pub force: bool,
@@ -93,11 +97,13 @@ pub async fn run(args: MasterArgs) -> Result<()> {
         dry_run: args.dry_run,
     };
 
-    println!(
-        "\n{}  {}",
-        "MASTERING".bold().cyan(),
-        args.input.display().to_string().white()
-    );
+    if !args.json {
+        println!(
+            "\n{}  {}",
+            "MASTERING".bold().cyan(),
+            args.input.display().to_string().white()
+        );
+    }
 
     let progress = indicatif::ProgressBar::new(100);
     progress.set_style(
@@ -121,6 +127,11 @@ pub async fn run(args: MasterArgs) -> Result<()> {
     let result = pipeline::run_with_control_and_policy(&job, &config, control, args.force).await?;
 
     progress.finish_and_clear();
+
+    if args.json {
+        println!("{}", serde_json::to_string_pretty(&result)?);
+        return Ok(());
+    }
 
     // Print results
     println!("\n{}", "Results".bold().green());

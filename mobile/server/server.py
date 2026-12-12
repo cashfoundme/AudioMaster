@@ -1,0 +1,432 @@
+#!/usr/bin/env python3
+"""Single-owner, authenticated AudioMaster HTTP bridge. No third-party Python modules."""
+import argparse
+import hmac
+import json
+import math
+import os
+import re
+import secrets
+import shutil
+import signal
+import ssl
+import subprocess
+import tempfile
+import threading
+import uuid
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import urlsplit
+
+API = 1
+MAX_FILE = 512 * 1024 * 1024
+MAX_TOTAL = 2 * 1024 * 1024 * 1024
+MAX_TRACKS = 20
+MAX_JOBS = 8
+MAX_JSON = 64 * 1024
+FORMATS = {"wav": "wav", "aiff": "aiff", "flac": "flac", "mp3": "mp3", "aac": "m4a"}
+INPUTS = {"wav", "aiff", "aif", "flac", "mp3", "aac", "m4a", "ogg", "wma"}
+BACKENDS = {"auto", "native", "matchering", "ai", "local-ml"}
+PROVIDERS = {"ollama", "lmstudio", "keyhanstudio", "openai", "anthropic"}
+PROJECT = Path(__file__).resolve().parents[2]
+
+
+class APIError(Exception):
+    def __init__(self, status, message):
+        super().__init__(message)
+        self.status = status
+
+
+def number(value, low, high):
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or not low <= value <= high:
+        raise APIError(400, f"Expected a finite number between {low} and {high}")
+    return value
+
+
+def name(value):
+    if not isinstance(value, str) or not 1 <= len(value) <= 180 or value in {".", ".."} or "/" in value or "\\" in value or any(ord(c) < 32 for c in value):
+        raise APIError(400, "Invalid file name")
+    if Path(value).suffix.lower().lstrip(".") not in INPUTS:
+        raise APIError(400, "Unsupported audio extension")
+    return value
+
+
+def validate(data):
+    if not isinstance(data, dict):
+        raise APIError(400, "Expected a JSON object")
+    tracks = data.get("tracks")
+    if not isinstance(tracks, list) or not 1 <= len(tracks) <= MAX_TRACKS:
+        raise APIError(400, f"Select 1–{MAX_TRACKS} tracks")
+    tracks = [name(t) for t in tracks]
+    mode = data.get("mode")
+    if mode not in ("analyze", "batch", "album") or mode == "album" and len(tracks) < 2:
+        raise APIError(400, "Invalid job mode")
+    reference = data.get("reference")
+    if reference is not None:
+        reference = name(reference)
+    backend, fmt = data.get("backend", "native"), data.get("format", "wav")
+    provider = data.get("provider")
+    if not isinstance(backend, str) or backend not in BACKENDS or not isinstance(fmt, str) or fmt not in FORMATS:
+        raise APIError(400, "Invalid backend or format")
+    if provider is not None and (not isinstance(provider, str) or provider not in PROVIDERS):
+        raise APIError(400, "Invalid AI provider")
+    if mode != "analyze" and backend == "matchering" and reference is None:
+        raise APIError(400, "Matchering requires a reference track")
+    depth = data.get("bit_depth", 24)
+    if type(depth) is not int or depth not in (16, 24, 32):
+        raise APIError(400, "Invalid bit depth")
+    offsets = data.get("offsets", [0] * len(tracks))
+    if not isinstance(offsets, list) or len(offsets) != len(tracks):
+        raise APIError(400, "One offset required per track")
+    return dict(tracks=tracks, reference=reference, mode=mode, backend=backend, format=fmt,
+                provider=provider, bit_depth=depth, target_lufs=number(data.get("target_lufs", -14), -24, -5),
+                max_relative_offset_lu=number(data.get("max_relative_offset_lu", 1.5), 0, 3),
+                offsets=[number(v, -3, 3) for v in offsets])
+
+
+class Job:
+    def __init__(self, root, spec):
+        self.id = uuid.uuid4().hex
+        self.root = root / self.id
+        self.root.mkdir(mode=0o700)
+        (self.root / "in").mkdir()
+        (self.root / "out").mkdir()
+        self.spec = spec
+        names = spec["tracks"] + ([spec["reference"]] if spec["reference"] else [])
+        self.inputs = [self.root / "in" / f"{i:02d}_{n}" for i, n in enumerate(names)]
+        self.uploaded = set()
+        self.uploading = set()
+        self.bytes = 0
+        self.state = "uploading"
+        self.message = "Waiting for audio"
+        self.results = []
+        self.files = {}
+        self.report = None
+        self.cancel = threading.Event()
+        self.lock = threading.RLock()
+        self.process = None
+
+    def snapshot(self):
+        with self.lock:
+            return dict(id=self.id, state=self.state, message=self.message, uploaded=len(self.uploaded),
+                        expected=len(self.inputs), results=self.results.copy(), report=self.report)
+
+    def terminate(self):
+        with self.lock:
+            self.cancel.set()
+            if self.state in ("uploading", "queued"):
+                self.state, self.message = "cancelled", "Cancelled"
+            if self.process and self.process.poll() is None:
+                try:
+                    os.killpg(self.process.pid, signal.SIGTERM)
+                except ProcessLookupError:
+                    pass
+
+
+class Bridge:
+    def __init__(self, cli, root, token):
+        self.cli = str(cli)
+        self.root = root
+        self.token = token
+        self.jobs = {}
+        self.lock = threading.RLock()
+        self.worker = threading.Lock()
+        self.env = dict(os.environ, MASTERING_PROJECT_DIR=str(PROJECT), RUST_LOG="off", NO_COLOR="1")
+
+    def get(self, job_id):
+        with self.lock:
+            if job_id not in self.jobs:
+                raise APIError(404, "Unknown job")
+            return self.jobs[job_id]
+
+    def create(self, spec):
+        with self.lock:
+            if len(self.jobs) >= MAX_JOBS:
+                raise APIError(409, "Delete an old job before adding another")
+            job = Job(self.root, spec)
+            self.jobs[job.id] = job
+            return job
+
+    def run_cli(self, job, args):
+        with job.lock:
+            if job.cancel.is_set():
+                raise RuntimeError("Cancelled")
+            job.process = subprocess.Popen([self.cli, *map(str, args)], cwd=PROJECT, env=self.env,
+                                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                                           start_new_session=True)
+            process = job.process
+        try:
+            stdout, stderr = process.communicate(timeout=1800)
+        except subprocess.TimeoutExpired:
+            os.killpg(process.pid, signal.SIGKILL)
+            process.communicate()
+            raise RuntimeError("Mastering command timed out")
+        finally:
+            with job.lock:
+                job.process = None
+        if job.cancel.is_set():
+            raise RuntimeError("Cancelled")
+        if process.returncode != 0:
+            # Do not relay raw CLI stderr: it may contain local paths or provider secrets.
+            print(f"Job {job.id}: CLI exited {process.returncode} ({args[0]})", flush=True)
+            raise RuntimeError(f"AudioMaster {args[0]} failed (exit {process.returncode}). Check the Mac configuration and audio format.")
+        return stdout
+
+    def options(self, job):
+        s = job.spec
+        args = [f"--backend={s['backend']}", f"--format={s['format']}",
+                f"--bit-depth={s['bit_depth']}", f"--target-lufs={s['target_lufs']}"]
+        if s["provider"] and s["backend"] == "ai":
+            args += [f"--ai-provider={s['provider']}"]
+        if s["reference"]:
+            args += ["--reference", job.inputs[-1]]
+        return args
+
+    def begin(self, job):
+        with job.lock:
+            if job.state != "uploading" or len(job.uploaded) != len(job.inputs):
+                raise APIError(409, "Upload all inputs before starting")
+            job.state, job.message = "queued", "Waiting for Mac"
+        threading.Thread(target=self.execute, args=(job,), daemon=True).start()
+
+    def execute(self, job):
+        with self.worker:
+            try:
+                with job.lock:
+                    if job.cancel.is_set():
+                        return
+                    job.state, job.message = "running", "Analyzing audio"
+                self.process_job(job)
+                with job.lock:
+                    if job.cancel.is_set():
+                        raise RuntimeError("Cancelled")
+                    job.state, job.message = "complete", "Complete"
+            except Exception as exc:
+                with job.lock:
+                    job.files.clear()
+                    job.report = None
+                    job.results = []
+                    job.state = "cancelled" if job.cancel.is_set() else "failed"
+                    job.message = "Cancelled" if job.cancel.is_set() else (str(exc) if isinstance(exc, RuntimeError) else "Invalid or incomplete engine response")
+                print(f"Job {job.id}: {type(exc).__name__}", flush=True)
+
+    def process_job(self, job):
+        s = job.spec
+        paths = job.inputs[:len(s["tracks"])]
+        results, files = [], {}
+        if s["mode"] == "album":
+            with job.lock:
+                job.message = "Mastering album and verifying delivery"
+            self.run_cli(job, ["album", *paths, "--output-directory", job.root / "out",
+                               f"--max-relative-offset-lu={s['max_relative_offset_lu']}",
+                               "--track-offsets-lu=" + ",".join(map(str, s["offsets"])), *self.options(job)])
+            report_path = job.root / "out" / "audiomaster-album-report.json"
+            report = json.loads(report_path.read_text())
+            if len(report["tracks"]) != len(paths):
+                raise RuntimeError("Incomplete album verification")
+            for i, item in enumerate(report["tracks"]):
+                out = job.root / "out" / f"{paths[i].stem}_mastered.{s['format']}"
+                pre = json.loads(self.run_cli(job, ["analyze", paths[i], "--json"]))
+                post = json.loads(self.run_cli(job, ["analyze", out, "--json"]))
+                results.append(self.result(job, i, pre, post, item.get("warnings", []), files, out, item["assigned_target_lufs"]))
+                # File paths in the album report are local implementation details.
+                item["input_path"] = s["tracks"][i]
+                item["output_path"] = results[-1]["output_name"]
+            report_path.write_text(json.dumps(report, indent=2))
+            files["report"] = (report_path, "audiomaster-album-report.json")
+            with job.lock:
+                job.report = report
+        else:
+            for i, path in enumerate(paths):
+                with job.lock:
+                    job.message = f"{'Analyzing' if s['mode'] == 'analyze' else 'Mastering'} {i+1}/{len(paths)}"
+                if s["mode"] == "analyze":
+                    pre = json.loads(self.run_cli(job, ["analyze", path, "--json"]))
+                    results.append(self.result(job, i, pre, None, [], files, None, None))
+                else:
+                    out = job.root / "out" / f"{path.stem}_mastered.{FORMATS[s['format']]}"
+                    data = json.loads(self.run_cli(job, ["master", path, "--output", out, "--json", *self.options(job)]))
+                    results.append(self.result(job, i, data["pre_analysis"], data["post_analysis"],
+                                               data.get("warnings", []), files, out, s["target_lufs"]))
+        with job.lock:
+            job.results, job.files = results, files
+
+    @staticmethod
+    def result(job, index, pre, post, warnings, files, out, target):
+        original = job.spec["tracks"][index]
+        for value in (pre, post):
+            if value and "metadata" in value:
+                value["metadata"].pop("path", None)
+        result = dict(index=index, name=original, source=pre, delivered=post, warnings=warnings, assigned_target_lufs=target)
+        if out:
+            if not out.is_file() or not post:
+                raise RuntimeError("Output not verified")
+            label = f"{Path(original).stem}_mastered{out.suffix}"
+            files[str(index)] = (out, label)
+            result.update(output_id=str(index), output_name=label)
+        return result
+
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = "AudioMasterRemote/1"
+    protocol_version = "HTTP/1.0"
+
+    def log_message(self, *_):
+        pass
+
+    def send_json(self, data, status=200):
+        body = json.dumps(data, allow_nan=False).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def length(self, limit):
+        try:
+            length = int(self.headers.get("Content-Length", ""))
+        except ValueError:
+            raise APIError(411, "Content-Length required")
+        if self.headers.get("Transfer-Encoding") or not 0 <= length <= limit:
+            raise APIError(413, "Invalid or excessive body length")
+        return length
+
+    def dispatch(self):
+        bridge = self.server.bridge
+        if not hmac.compare_digest(self.headers.get("Authorization", "").encode(), ("Bearer " + bridge.token).encode()):
+            raise APIError(401, "Invalid pairing token")
+        parts = urlsplit(self.path).path.strip("/").split("/")
+        if self.command == "GET" and parts == ["v1", "health"]:
+            return self.send_json(dict(api=API, service="AudioMaster", max_tracks=MAX_TRACKS, max_file_bytes=MAX_FILE))
+        if self.command == "POST" and parts == ["v1", "jobs"]:
+            try:
+                spec = validate(json.loads(self.rfile.read(self.length(MAX_JSON))))
+            except (ValueError, UnicodeError):
+                raise APIError(400, "Invalid JSON")
+            return self.send_json(bridge.create(spec).snapshot(), 201)
+        if len(parts) < 3 or parts[:2] != ["v1", "jobs"]:
+            raise APIError(404, "Unknown route")
+        job = bridge.get(parts[2])
+        tail = parts[3:]
+        if self.command == "GET" and not tail:
+            return self.send_json(job.snapshot())
+        if self.command == "PUT" and len(tail) == 2 and tail[0] == "inputs" and re.fullmatch(r"[0-9]{1,2}", tail[1]):
+            index = int(tail[1])
+            size = self.length(MAX_FILE)
+            if not 0 <= index < len(job.inputs) or size == 0:
+                raise APIError(400, "Invalid upload")
+            with job.lock:
+                if job.state != "uploading" or index in job.uploaded or index in job.uploading:
+                    raise APIError(409, "Cannot replace an input")
+                if job.bytes + size > MAX_TOTAL or shutil.disk_usage(job.root).free < size + 512*1024*1024:
+                    raise APIError(413, "Job or disk capacity exceeded")
+                job.bytes += size
+                job.uploading.add(index)
+            success = False
+            try:
+                with job.inputs[index].open("xb") as f:
+                    left = size
+                    while left:
+                        if job.cancel.is_set():
+                            raise APIError(409, "Cancelled")
+                        chunk = self.rfile.read(min(left, 1024*1024))
+                        if not chunk:
+                            raise APIError(400, "Incomplete upload")
+                        f.write(chunk)
+                        left -= len(chunk)
+                success = True
+            finally:
+                with job.lock:
+                    job.uploading.discard(index)
+                    if success:
+                        job.uploaded.add(index)
+                    else:
+                        job.bytes -= size
+                        job.inputs[index].unlink(missing_ok=True)
+            return self.send_json(job.snapshot())
+        if self.command == "POST" and tail == ["start"]:
+            bridge.begin(job)
+            return self.send_json(job.snapshot(), 202)
+        if self.command == "POST" and tail == ["cancel"]:
+            job.terminate()
+            return self.send_json(job.snapshot())
+        if self.command == "DELETE" and not tail:
+            with bridge.lock, job.lock:
+                if job.state in ("queued", "running") or job.uploading:
+                    raise APIError(409, "Cancel and wait for the job to stop first")
+                shutil.rmtree(job.root)
+                bridge.jobs.pop(job.id)
+            return self.send_json({"deleted": True})
+        if self.command == "GET" and len(tail) == 2 and tail[0] == "files":
+            with job.lock:
+                if job.state != "complete" or tail[1] not in job.files:
+                    raise APIError(404, "Output unavailable")
+                path, _ = job.files[tail[1]]
+                with path.open("rb") as f:
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/octet-stream")
+                    self.send_header("Content-Length", str(path.stat().st_size))
+                    self.end_headers()
+                    shutil.copyfileobj(f, self.wfile)
+            return
+        raise APIError(404, "Unknown route")
+
+    def handle_request(self):
+        self.connection.settimeout(60)
+        try:
+            self.dispatch()
+        except APIError as exc:
+            self.send_json({"error": str(exc)}, exc.status)
+        except (BrokenPipeError, ConnectionResetError, TimeoutError):
+            pass
+        except Exception as exc:
+            print(f"Request failed: {type(exc).__name__}", flush=True)
+            self.send_json({"error": "Server error"}, 500)
+
+    do_GET = do_POST = do_PUT = do_DELETE = handle_request
+
+
+class Server(ThreadingHTTPServer):
+    daemon_threads = True
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--cli", type=Path, default=PROJECT / "target/release/mastering")
+    parser.add_argument("--bind", default="127.0.0.1")
+    parser.add_argument("--port", type=int, default=8765)
+    parser.add_argument("--cert", type=Path)
+    parser.add_argument("--key", type=Path)
+    parser.add_argument("--allow-insecure-lan", action="store_true", help="Explicitly permit HTTP on a trusted private LAN/VPN")
+    args = parser.parse_args()
+    if args.bind not in ("127.0.0.1", "localhost") and not args.cert and not args.allow_insecure_lan:
+        parser.error("Non-loopback HTTP requires --allow-insecure-lan or TLS")
+    if bool(args.cert) != bool(args.key):
+        parser.error("Both --cert and --key are required")
+    cli = args.cli.expanduser().resolve()
+    if not cli.is_file() or not os.access(cli, os.X_OK):
+        parser.error("Build the mastering CLI first or specify --cli")
+    token = os.environ.get("AUDIOMASTER_REMOTE_TOKEN") or secrets.token_urlsafe(32)
+    if len(token) < 24:
+        parser.error("Pairing token must contain at least 24 characters")
+    with tempfile.TemporaryDirectory(prefix="audiomaster-remote-") as root:
+        bridge = Bridge(cli, Path(root), token)
+        with Server((args.bind, args.port), Handler) as http:
+            http.bridge = bridge
+            if args.cert:
+                ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+                ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+                ctx.load_cert_chain(args.cert, args.key)
+                http.socket = ctx.wrap_socket(http.socket, server_side=True)
+            print(f"AudioMaster Remote: {'https' if args.cert else 'http'}://{args.bind}:{args.port}\nPairing token: {token}\nDo not expose this port to the public internet.", flush=True)
+            try:
+                http.serve_forever()
+            except KeyboardInterrupt:
+                pass
+            finally:
+                for job in list(bridge.jobs.values()):
+                    job.terminate()
+
+
+if __name__ == "__main__":
+    main()
