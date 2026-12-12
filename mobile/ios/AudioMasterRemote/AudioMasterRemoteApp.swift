@@ -195,7 +195,7 @@ final class Workspace: ObservableObject {
         maxOffset = 1.5; albumMode = true; saveDefaults()
     }
     var diagnostics: String {
-        let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.2.0"
+        let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.2.1"
         let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "3"
         let checkTime = checkedAt.map { ISO8601DateFormatter().string(from: $0) } ?? "Never"
         let transport = URLComponents(string: address)?.scheme == "https" ? "HTTPS" : (address.isEmpty ? "Not set" : "HTTP (private LAN/VPN)")
@@ -1419,7 +1419,7 @@ private struct SettingsScreen: View {
                         Spacer()
                     }.padding().navigationTitle("About")
                 }
-                LabeledContent("Version", value: Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.2.0")
+                LabeledContent("Version", value: Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.2.1")
                 LabeledContent("Build", value: Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "2")
                 Button(action: replay) { Label("Replay Introduction", systemImage: "sparkles") }
             }
