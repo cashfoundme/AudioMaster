@@ -193,6 +193,7 @@ class Bridge:
         self.lock = threading.RLock()
         self.worker = threading.Lock()
         self.env = dict(os.environ, MASTERING_PROJECT_DIR=str(PROJECT), RUST_LOG="off", NO_COLOR="1")
+        self.album_json = None
 
     def get(self, job_id):
         with self.lock:
@@ -271,6 +272,16 @@ class Bridge:
                     job.message = "Cancelled" if job.cancel.is_set() else (str(exc) if isinstance(exc, RuntimeError) else "Invalid or incomplete engine response")
                 print(f"Job {job.id}: {type(exc).__name__}", flush=True)
 
+    def supports_album_json(self):
+        if self.album_json is None:
+            try:
+                probe = subprocess.run([self.cli, "album", "--help"], cwd=PROJECT, env=self.env,
+                                       capture_output=True, text=True, timeout=10)
+                self.album_json = probe.returncode == 0 and bool(re.search(r"(?m)^\s*--json(?:\s|$)", probe.stdout))
+            except (OSError, subprocess.TimeoutExpired):
+                self.album_json = False
+        return self.album_json
+
     def process_job(self, job):
         s = job.spec
         paths = job.inputs[:len(s["tracks"])]
@@ -278,17 +289,27 @@ class Bridge:
         if s["mode"] == "album":
             with job.lock:
                 job.message = "Mastering album and verifying delivery"
-            self.run_cli(job, ["album", *paths, "--output-directory", job.root / "out",
+            modern = self.supports_album_json()
+            raw = self.run_cli(job, ["album", *paths, "--output-directory", job.root / "out",
                                f"--max-relative-offset-lu={s['max_relative_offset_lu']}",
-                               "--track-offsets-lu=" + ",".join(map(str, s["offsets"])), *self.options(job)])
+                               "--track-offsets-lu=" + ",".join(map(str, s["offsets"])), *self.options(job), *(["--json"] if modern else [])])
+            measurements = json.loads(raw)["tracks"] if modern else None
             report_path = job.root / "out" / "audiomaster-album-report.json"
             report = json.loads(report_path.read_text())
-            if len(report["tracks"]) != len(paths):
+            if len(report["tracks"]) != len(paths) or (modern and len(measurements) != len(paths)):
                 raise RuntimeError("Incomplete album verification")
             for i, item in enumerate(report["tracks"]):
                 out = job.root / "out" / f"{paths[i].stem}_mastered.{s['format']}"
-                pre = json.loads(self.run_cli(job, ["analyze", paths[i], "--json"]))
-                post = json.loads(self.run_cli(job, ["analyze", out, "--json"]))
+                if modern:
+                    measurement = measurements[i]
+                    if Path(measurement["output_path"]).resolve() != out.resolve():
+                        raise RuntimeError("Album verification order mismatch")
+                    pre, post = measurement["pre_analysis"], measurement["post_analysis"]
+                    if not isinstance(pre, dict) or not isinstance(post, dict):
+                        raise RuntimeError("Incomplete album measurements")
+                else:
+                    pre = json.loads(self.run_cli(job, ["analyze", paths[i], "--json"]))
+                    post = json.loads(self.run_cli(job, ["analyze", out, "--json"]))
                 results.append(self.result(job, i, pre, post, item.get("warnings", []), files, out, item["assigned_target_lufs"]))
                 # File paths in the album report are local implementation details.
                 item["input_path"] = s["tracks"][i]
@@ -441,12 +462,15 @@ class Handler(BaseHTTPRequestHandler):
                 if job.state != "complete" or tail[1] not in job.files:
                     raise APIError(404, "Output unavailable")
                 path, _ = job.files[tail[1]]
-                with path.open("rb") as f:
-                    self.send_response(200)
-                    self.send_header("Content-Type", "application/octet-stream")
-                    self.send_header("Content-Length", str(path.stat().st_size))
-                    self.end_headers()
-                    shutil.copyfileobj(f, self.wfile)
+                f = path.open("rb")
+            # An open file descriptor remains valid if the job is deleted on POSIX.
+            # Do not hold the job lock during network I/O.
+            with f:
+                self.send_response(200)
+                self.send_header("Content-Type", "application/octet-stream")
+                self.send_header("Content-Length", str(os.fstat(f.fileno()).st_size))
+                self.end_headers()
+                shutil.copyfileobj(f, self.wfile, length=256 * 1024)
             return
         raise APIError(404, "Unknown route")
 

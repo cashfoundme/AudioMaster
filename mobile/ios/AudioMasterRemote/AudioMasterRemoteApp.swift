@@ -2,6 +2,7 @@ import SwiftUI
 import UniformTypeIdentifiers
 import AVFoundation
 import UIKit
+import UserNotifications
 
 private let cyan = Color(red: 0.22, green: 0.74, blue: 0.89)
 private let violet = Color(red: 0.64, green: 0.57, blue: 0.98)
@@ -10,6 +11,7 @@ private let canvasColor = Color(red: 0.025, green: 0.04, blue: 0.08)
 
 @main
 struct AudioMasterRemoteApp: App {
+    @UIApplicationDelegateAdaptor(RemoteNotificationDelegate.self) private var notifications
     var body: some Scene {
         WindowGroup {
             WorkspaceView()
@@ -17,6 +19,23 @@ struct AudioMasterRemoteApp: App {
                 .tint(cyan)
         }
     }
+}
+
+final class RemoteNotificationDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCenterDelegate {
+    func application(_ application: UIApplication, didFinishLaunchingWithOptions options: [UIApplication.LaunchOptionsKey: Any]? = nil) -> Bool {
+        UNUserNotificationCenter.current().delegate = self
+        return true
+    }
+    nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter, willPresent notification: UNNotification,
+                                           withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void) {
+        completionHandler([.banner, .sound])
+    }
+}
+
+private final class PlaybackEvents: NSObject, AVAudioPlayerDelegate {
+    let finished: (AVAudioPlayer) -> Void
+    init(finished: @escaping (AVAudioPlayer) -> Void) { self.finished = finished }
+    func audioPlayerDidFinishPlaying(_ player: AVAudioPlayer, successfully flag: Bool) { finished(player) }
 }
 
 struct PreviewPair {
@@ -50,6 +69,46 @@ final class Workspace: ObservableObject {
     @Published private(set) var importing = false
     @Published var message = ""
     @Published var exports: [String: URL] = [:]
+    @Published private(set) var downloading: Set<String> = []
+    @Published private(set) var downloadingAll = false
+    @Published var notificationsEnabled = UserDefaults.standard.object(forKey: "jobNotifications") as? Bool ?? true
+    private var notified = Set<String>()
+    private var backgroundTask = UIBackgroundTaskIdentifier.invalid
+    private var requestedOutput: UUID?
+    private lazy var playbackEvents = PlaybackEvents { [weak self] ended in
+        Task { @MainActor in
+            guard let self, self.player === ended else { return }
+            self.playing = false
+        }
+    }
+
+    func requestNotifications() {
+        guard notificationsEnabled else { return }
+        Task { _ = try? await UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) }
+    }
+    func setNotifications(_ enabled: Bool) {
+        notificationsEnabled = enabled
+        UserDefaults.standard.set(enabled, forKey: "jobNotifications")
+        if enabled { requestNotifications() }
+    }
+    private func notify(_ id: String, title: String, body: String) {
+        guard notificationsEnabled, notified.insert(id).inserted else { return }
+        let content = UNMutableNotificationContent()
+        content.title = title; content.body = body; content.sound = .default
+        UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: id, content: content, trigger: nil))
+    }
+    func backgrounded() {
+        guard busy, backgroundTask == .invalid else { return }
+        backgroundTask = UIApplication.shared.beginBackgroundTask(withName: "AudioMaster status") { [weak self] in
+            Task { @MainActor in self?.endBackgroundTask() }
+        }
+    }
+    func endBackgroundTask() {
+        guard backgroundTask != .invalid else { return }
+        UIApplication.shared.endBackgroundTask(backgroundTask)
+        backgroundTask = .invalid
+    }
+
     @Published var address = UserDefaults.standard.string(forKey: "remoteAddress") ?? ""
     @Published var token = PairingKey.read()
     @Published var playing = false
@@ -267,8 +326,8 @@ final class Workspace: ObservableObject {
         maxOffset = 1.5; albumMode = true; saveDefaults()
     }
     var diagnostics: String {
-        let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.2.2"
-        let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "4"
+        let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.2.3"
+        let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "5"
         let checkTime = checkedAt.map { ISO8601DateFormatter().string(from: $0) } ?? "Never"
         let transport = URLComponents(string: address)?.scheme == "https" ? "HTTPS" : (address.isEmpty ? "Not set" : "HTTP (private LAN/VPN)")
         let currentJob = status.flatMap { ["uploading", "queued", "running", "complete", "failed", "cancelled"].contains($0.state) ? $0.state : "Unknown" } ?? "Idle"
@@ -349,6 +408,18 @@ final class Workspace: ObservableObject {
         results = []; report = nil; completedMasterJob = nil
     }
     var locked: Bool { importing || busy || activeID != nil }
+    var settingsLocked: Bool { importing || busy || (activeID != nil && status?.terminal != true) }
+    var transfersActive: Bool { !downloading.isEmpty || downloadingAll }
+    var deliveryFiles: [(String, String)] {
+        var files = results.compactMap { result -> (String, String)? in
+            guard let id = result.output_id, let name = result.output_name else { return nil }
+            return (id, name)
+        }
+        if report != nil { files.append(("report", "audiomaster-album-report.json")) }
+        return files
+    }
+    var canDownload: Bool { activeID != nil && status?.state == "complete" && completedMasterJob == activeID }
+
     var selectedResult: TrackResult? {
         guard let i = tracks.firstIndex(where: { $0.id == selected }) else { return nil }
         return results.first(where: { $0.index == i })
@@ -357,6 +428,7 @@ final class Workspace: ObservableObject {
         guard !locked && !tracks.isEmpty else { return }
         let chosen = tracks.first { $0.id == selected }
         if renderPreview && chosen == nil { return }
+        requestNotifications()
         busy = true
         operation = renderPreview ? "preview" : (analyze ? "analysis" : "mastering")
         lastJobState = "starting"
@@ -383,6 +455,7 @@ final class Workspace: ObservableObject {
         work = Task {
             defer {
                 busy = false
+                endBackgroundTask()
                 if activeID == nil { discardPendingPreview() }
             }
             do {
@@ -457,8 +530,9 @@ final class Workspace: ObservableObject {
                         previewSide = "Mastered"
                         message = "30-second preview ready"
                         record("Preview fetched and Mac job cleaned")
+                        notify(id + "-preview", title: "Preview ready", body: "Your level-matched 30-second preview is ready to play.")
                     } else {
-                        if value.state == "failed" { error = value.message }
+                        if value.state == "failed" { error = value.message; notify(id + "-failed", title: "AudioMaster job failed", body: "Open AudioMaster for details.") }
                         try await api.delete(id)
                         discardPendingPreview()
                     }
@@ -469,13 +543,15 @@ final class Workspace: ObservableObject {
                 report = value.report
                 if AnalysisPresentation.completedMaster(state: value.state, outputCount: value.results.filter { $0.output_id != nil }.count) {
                     completedMasterJob = id
+                    notify(id + "-master", title: "Mastering complete", body: "Your mastered tracks are ready to download.")
                 }
-                if value.state == "failed" { error = value.message }
+                if value.state == "failed" { error = value.message; notify(id + "-failed", title: "AudioMaster job failed", body: "Open AudioMaster for details.") }
                 if value.state == "complete", !value.results.isEmpty,
                    value.results.allSatisfy({ $0.output_id == nil }) {
                     try await api.delete(id)
                     activeID = nil; activeAPI = nil; status = nil
                     message = "Analysis complete"
+                    notify(id + "-analysis", title: "Analysis complete", body: "Track measurements are ready.")
                 }
                 return
             }
@@ -486,7 +562,7 @@ final class Workspace: ObservableObject {
         guard !busy, let id = activeID, let api = activeAPI else { return }
         busy = true
         work = Task {
-            defer { busy = false }
+            defer { busy = false; endBackgroundTask() }
             do { try await poll(api, id: id) }
             catch { recordFailure("Resume job", error); self.error = error.localizedDescription }
         }
@@ -497,14 +573,16 @@ final class Workspace: ObservableObject {
         // Wait for the original task before changing state.
         await work?.value
         busy = true
-        defer { busy = false }
+        defer { busy = false; endBackgroundTask() }
         do {
             status = try await api.cancel(id)
             try await poll(api, id: id)
         } catch { self.error = error.localizedDescription }
     }
     func finishJob() async {
-        guard !busy, let id = activeID, let api = activeAPI else { return }
+        guard !busy, !transfersActive, let id = activeID, let api = activeAPI else { return }
+        busy = true
+        defer { busy = false; endBackgroundTask() }
         do {
             try await api.delete(id)
             activeID = nil; activeAPI = nil
@@ -513,20 +591,55 @@ final class Workspace: ObservableObject {
             message = "Ready"
         } catch { self.error = error.localizedDescription }
     }
-    func download(_ file: String, name: String) async {
-        guard let id = activeID, let api = activeAPI, !busy else { return }
-        busy = true
-        defer { busy = false }
+    @discardableResult
+    func download(_ file: String, name: String) async -> URL? {
+        if let cached = exports[file] { return cached }
+        guard canDownload, let id = activeID, let api = activeAPI, !busy,
+              downloading.count < 2, downloading.insert(file).inserted else { return nil }
+        defer { downloading.remove(file) }
         do {
-            exports[file] = try await api.download(job: id, file: file, name: name)
+            let url = try await api.download(job: id, file: file, name: name)
+            exports[file] = url
             record("Output download completed")
-        } catch { recordFailure("Output download", error); self.error = error.localizedDescription }
+            return url
+        } catch { recordFailure("Output download", error); self.error = error.localizedDescription; return nil }
+    }
+    func downloadAll() async {
+        guard canDownload, !transfersActive else { return }
+        downloadingAll = true
+        defer { downloadingAll = false }
+        let files = deliveryFiles.filter { exports[$0.0] == nil }
+        for i in stride(from: 0, to: files.count, by: 2) {
+            let first = files[i]
+            if i + 1 < files.count {
+                let second = files[i + 1]
+                async let a = download(first.0, name: first.1)
+                async let b = download(second.0, name: second.1)
+                _ = await (a, b)
+            } else { await download(first.0, name: first.1) }
+        }
+    }
+    func isOutputPlaying(_ id: String) -> Bool {
+        comparisonKey == nil && exports[id] != nil && currentAudioURL == exports[id] && playing
+    }
+    func toggleOutput(_ file: String, name: String) async {
+        let request = UUID()
+        requestedOutput = request
+        guard let url = await download(file, name: name), requestedOutput == request else { return }
+        if currentAudioURL == url, comparisonKey == nil, let player {
+            if player.isPlaying { player.pause(); playing = false }
+            else {
+                if player.duration - player.currentTime < 0.01 { player.currentTime = 0 }
+                playing = player.play()
+            }
+        } else { play(url) }
     }
     func play(_ url: URL, volume: Float = 1, position: Double = 0) {
         do {
             stopPlaying()
             try AVAudioSession.sharedInstance().setCategory(.playback)
             player = try AVAudioPlayer(contentsOf: url)
+            player?.delegate = playbackEvents
             currentAudioURL = url
             player?.volume = volume
             if let player { player.currentTime = min(max(0, position), player.duration) }
@@ -571,6 +684,7 @@ final class Workspace: ObservableObject {
                 let b = try AVAudioPlayer(contentsOf: mastered)
                 a.volume = PreviewAudio.gain(loudness: originalLU, other: masteredLU)
                 b.volume = PreviewAudio.gain(loudness: masteredLU, other: originalLU)
+                a.delegate = playbackEvents; b.delegate = playbackEvents
                 a.prepareToPlay(); b.prepareToPlay()
                 comparisonPlayers = ["Original": a, "Mastered": b]
                 comparisonKey = key
@@ -664,6 +778,18 @@ private struct AudioDocumentPicker: UIViewControllerRepresentable {
     }
 }
 
+private struct ExportSheet: Identifiable {
+    let id = UUID()
+    let urls: [URL]
+}
+private struct NativeExportSheet: UIViewControllerRepresentable {
+    let urls: [URL]
+    func makeUIViewController(context: Context) -> UIActivityViewController {
+        UIActivityViewController(activityItems: urls, applicationActivities: nil)
+    }
+    func updateUIViewController(_ controller: UIActivityViewController, context: Context) {}
+}
+
 private enum WorkspaceSheet: String, Identifiable {
     case settings, tracks, reference, trackInfo
     var id: String { rawValue }
@@ -671,6 +797,9 @@ private enum WorkspaceSheet: String, Identifiable {
 
 struct WorkspaceView: View {
     @StateObject private var model = Workspace()
+    @Environment(\.scenePhase) private var scenePhase
+    @State private var exportSheet: ExportSheet?
+    @State private var sharing = false
     @State private var activeSheet: WorkspaceSheet?
     @State private var tab = 0
     @State private var clearJob = false
@@ -683,27 +812,10 @@ struct WorkspaceView: View {
 
     var body: some View {
         TabView(selection: $tab) {
-            NavigationStack {
-                studioScreen(stage, visibleTab: 0)
-                    .navigationTitle(stage == .complete && model.completedMasterJob != nil ? "Results" : model.tracks.isEmpty ? "" : "AudioMaster")
-                    .toolbar {
-                        ToolbarItem(placement: .topBarLeading) {
-                            Button { activeSheet = .settings } label: { Image(systemName: "gearshape") }.accessibilityLabel("Settings")
-                        }
-                        ToolbarItem(placement: .topBarTrailing) {
-                            Button { activeSheet = .tracks } label: { Image(systemName: "plus") }
-                                .disabled(model.locked).accessibilityLabel("Import songs")
-                        }
-                    }
-            }
-            .tabItem { Label("Workspace", systemImage: "waveform") }.tag(0)
-            // Keep the existing Master tab as a shortcut to the very same studio
-            // controls. Completion always returns to the Workspace results phase.
-            NavigationStack {
-                studioScreen(.master, visibleTab: 1)
-                    .navigationTitle("Master")
-            }
-            .tabItem { Label("Master", systemImage: "slider.horizontal.3") }.tag(1)
+            workspaceScreen
+                .tabItem { Label("Workspace", systemImage: "waveform") }.tag(0)
+            masterScreen
+                .tabItem { Label("Master", systemImage: "slider.horizontal.3") }.tag(1)
             NavigationStack { DeviceSetupView(model: model, health: $healthTab) }
             .tabItem { Label("Mac", systemImage: "desktopcomputer") }.tag(2)
         }
@@ -711,6 +823,11 @@ struct WorkspaceView: View {
             stage = stage.afterMasterCompletion(id != nil)
             if id != nil { tab = 0 }
         }
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .background { model.backgrounded() }
+            if phase == .active { model.endBackgroundTask() }
+        }
+        .sheet(item: $exportSheet) { NativeExportSheet(urls: $0.urls) }
         .task { await model.reconnect(); if !seenIntroduction { showIntroduction = true } }
         .sheet(item: $activeSheet) { sheet in
             switch sheet {
@@ -753,66 +870,59 @@ struct WorkspaceView: View {
     }
 
     private func navigate(_ next: StudioStage) {
+        if next == .master { tab = 1; return }
         if next == .complete && model.completedMasterJob == nil { return }
         stage = next
         tab = 0
     }
 
-    private func studioScreen(_ phase: StudioStage, visibleTab: Int) -> some View {
+    private var workspaceScreen: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
+                HStack {
+                    Spacer()
+                    Button { activeSheet = .settings } label: {
+                        Image(systemName: "gearshape").font(.title3).frame(width: 44, height: 44)
+                            .glassEffect(.regular.interactive(), in: Circle())
+                    }.accessibilityLabel("Settings")
+                }
                 if model.tracks.isEmpty {
                     emptyState
                     jobCard
+                } else if stage == .complete && model.completedMasterJob != nil {
+                    successPage
                 } else {
-                    phaseSelector(phase)
-                    if phase == .complete && model.completedMasterJob != nil {
-                        successPage
-                    } else {
-                        studioHeader
-                        trackList
-                        if let track = model.tracks.first(where: { $0.id == model.selected }) {
-                            monitorLane(track)
-                        }
-                        if phase == .master {
-                            masteringControls
-                        } else {
-                            analysisActions
-                            analysisCard
-                        }
-                        jobCard
+                    studioHeader
+                    trackList
+                    if let track = model.tracks.first(where: { $0.id == model.selected }) {
+                        if tab == 0 { StudioPlaybackDock(model: model, track: track).id(track.id) }
+                        monitorLane(track)
                     }
+                    analysisActions
+                    analysisCard
+                    jobCard
                 }
             }.padding(16)
-        }
-        .id(phase)
-        .background(StudioGrid())
-        .safeAreaInset(edge: .bottom, spacing: 0) {
-            if phase != .complete,
-               let track = model.tracks.first(where: { $0.id == model.selected }) {
-                // Only the visible studio owns the waveform decoder.
-                if tab == visibleTab {
-                    StudioPlaybackDock(model: model, track: track).id(track.id)
-                }
-            }
-        }
+        }.id(stage).background(StudioGrid())
     }
 
-    private func phaseSelector(_ phase: StudioStage) -> some View {
-        HStack(spacing: 7) {
-            ForEach(StudioStage.allCases, id: \.self) { item in
-                Button { navigate(item) } label: {
-                    HStack(spacing: 5) {
-                        Image(systemName: item == .analyze ? "chart.bar.xaxis" : item == .master ? "slider.horizontal.3" : "checkmark.circle")
-                        Text(item.rawValue).font(.caption.weight(.semibold))
-                    }.frame(maxWidth: .infinity).padding(.vertical, 10)
-                        .foregroundStyle(phase == item ? cyan : Color.secondary)
-                        .background(phase == item ? cyan.opacity(0.12) : Color.clear, in: Capsule())
-                }.buttonStyle(.plain)
-                    .disabled(item == .complete && model.completedMasterJob == nil)
-                    .accessibilityAddTraits(phase == item ? .isSelected : [])
-            }
-        }.padding(4).glassEffect(.regular, in: Capsule())
+    private var masterScreen: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 18) {
+                masteringControls
+                previewCard
+                if let result = model.selectedResult, let source = result.source, let id = result.output_id, let name = result.output_name {
+                    if model.exports[id] != nil { fullComparisonCard(result: result, source: source) }
+                    else if model.canDownload {
+                        Button("Download selected master for full A/B", systemImage: "arrow.down.circle") {
+                            Task { await model.download(id, name: name) }
+                        }.disabled(model.downloading.contains(id) || model.transfersActive)
+                    }
+                }
+                Text("A/B uses the track selected in Workspace.").font(.subheadline).foregroundStyle(.secondary)
+                jobCard
+            }.padding(16)
+        }.background(StudioGrid())
     }
 
     private var studioHeader: some View {
@@ -979,7 +1089,6 @@ struct WorkspaceView: View {
     private var analysisCard: some View {
         VStack(alignment: .leading, spacing: 14) {
             Text("Track analysis").font(.headline)
-            previewCard
             if let result = model.selectedResult, let source = result.source {
                 Text(result.name).font(.caption).foregroundStyle(.secondary)
                 loudnessMeters(source)
@@ -996,9 +1105,6 @@ struct WorkspaceView: View {
                     metricCard("Peak", source.peak_db, result.delivered?.peak_db, " dB")
                     metricCard("Correlation", source.stereo_correlation, result.delivered?.stereo_correlation, "")
                     metricCard("Momentary LUFS", source.lufs_momentary_max, result.delivered?.lufs_momentary_max, "")
-                }
-                if let outputID = result.output_id, model.exports[outputID] != nil {
-                    fullComparisonCard(result: result, source: source)
                 }
                 Text("\(source.metadata.format) · \(source.metadata.sample_rate) Hz · \(source.metadata.channels) ch").font(.caption).foregroundStyle(.secondary)
                 if let target = result.assigned_target_lufs { Text("Assigned target: \(metric(target, " LUFS"))").font(.caption).foregroundStyle(violet) }
@@ -1130,68 +1236,70 @@ struct WorkspaceView: View {
 
     private var masteringControls: some View {
         VStack(alignment: .leading, spacing: 18) {
-            Text("Master \(model.tracks.count) tracks").font(.title2.bold())
-            VStack(alignment: .leading, spacing: 12) {
-                Text("Preset & loudness").font(.headline)
-                LazyVGrid(columns: [GridItem(.adaptive(minimum: 105))]) {
-                    ForEach(presets.indices, id: \.self) { index in
-                        presetButton(name: presets[index].0, target: presets[index].1)
-                    }
-                }
-                HStack { Text("Target LUFS"); Spacer(); Text(metric(model.target, "")).font(.title3.monospacedDigit()).foregroundStyle(cyan) }
-                Slider(value: $model.target, in: -24 ... -5, step: 0.5)
-            }.padding(16).background(panel, in: RoundedRectangle(cornerRadius: 22))
-            if model.tracks.count > 1 {
+            Text("Mastering").font(.title.bold())
+            VStack(alignment: .leading, spacing: 18) {
                 VStack(alignment: .leading, spacing: 12) {
-                    Toggle("Album continuity", isOn: $model.albumMode)
-                    Text("Preserve intentional relative loudness differences.").font(.caption).foregroundStyle(.secondary)
-                    if model.albumMode {
-                        HStack { Text("Max relative offset"); Spacer(); Text(String(format: "%.2f LU", model.maxOffset)).monospacedDigit() }
-                        Slider(value: $model.maxOffset, in: 0...3, step: 0.25)
-                        ForEach($model.tracks) { $track in
-                            VStack(alignment: .leading) {
-                                HStack { Text(track.name).lineLimit(1); Spacer(); Text(String(format: "%+.2f LU", track.offset)).monospacedDigit() }.font(.caption)
-                                Slider(value: $track.offset, in: -3...3, step: 0.25)
-                            }
+                    Text("Preset & loudness").font(.headline)
+                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 105))]) {
+                        ForEach(presets.indices, id: \.self) { index in
+                            presetButton(name: presets[index].0, target: presets[index].1)
                         }
                     }
+                    HStack { Text("Target LUFS"); Spacer(); Text(metric(model.target, "")).font(.title3.monospacedDigit()).foregroundStyle(cyan) }
+                    Slider(value: $model.target, in: -24 ... -5, step: 0.5)
                 }.padding(16).background(panel, in: RoundedRectangle(cornerRadius: 22))
-            }
-            VStack(alignment: .leading, spacing: 12) {
-                Text("Backend").font(.headline)
-                Picker("Backend", selection: $model.backend) {
-                    Text("Auto").tag("auto"); Text("Native").tag("native"); Text("Matchering").tag("matchering"); Text("AI advisor").tag("ai"); Text("Local ML").tag("local-ml")
-                }.pickerStyle(.menu)
-                if model.backend == "ai" {
-                    Picker("AI provider", selection: $model.provider) {
-                        Text("Ollama").tag("ollama"); Text("LM Studio").tag("lmstudio"); Text("KeyhanStudio").tag("keyhanstudio"); Text("OpenAI").tag("openai"); Text("Anthropic").tag("anthropic")
+                if model.tracks.count > 1 {
+                    VStack(alignment: .leading, spacing: 12) {
+                        Toggle("Album continuity", isOn: $model.albumMode)
+                        Text("Preserve intentional relative loudness differences.").font(.caption).foregroundStyle(.secondary)
+                        if model.albumMode {
+                            HStack { Text("Max relative offset"); Spacer(); Text(String(format: "%.2f LU", model.maxOffset)).monospacedDigit() }
+                            Slider(value: $model.maxOffset, in: 0...3, step: 0.25)
+                            ForEach($model.tracks) { $track in
+                                VStack(alignment: .leading) {
+                                    HStack { Text(track.name).lineLimit(1); Spacer(); Text(String(format: "%+.2f LU", track.offset)).monospacedDigit() }.font(.caption)
+                                    Slider(value: $track.offset, in: -3...3, step: 0.25)
+                                }
+                            }
+                        }
+                    }.padding(16).background(panel, in: RoundedRectangle(cornerRadius: 22))
+                }
+                VStack(alignment: .leading, spacing: 12) {
+                    Text("Backend").font(.headline)
+                    Picker("Backend", selection: $model.backend) {
+                        Text("Auto").tag("auto"); Text("Native").tag("native"); Text("Matchering").tag("matchering"); Text("AI advisor").tag("ai"); Text("Local ML").tag("local-ml")
+                    }.pickerStyle(.menu)
+                    if model.backend == "ai" {
+                        Picker("AI provider", selection: $model.provider) {
+                            Text("Ollama").tag("ollama"); Text("LM Studio").tag("lmstudio"); Text("KeyhanStudio").tag("keyhanstudio"); Text("OpenAI").tag("openai"); Text("Anthropic").tag("anthropic")
+                        }
+                        Text("Models and API keys are configured on the Mac.").font(.caption).foregroundStyle(.secondary)
                     }
-                    Text("Models and API keys are configured on the Mac.").font(.caption).foregroundStyle(.secondary)
-                }
-                Button { activeSheet = .reference } label: {
-                    Label(model.reference?.name ?? "Choose reference track", systemImage: "music.note.list").lineLimit(1)
-                }.buttonStyle(.bordered)
-                if model.reference != nil {
-                    Button("Remove reference", role: .destructive) { model.reference = nil }.font(.caption)
-                }
-                if model.backend == "matchering" && model.reference == nil {
-                    Text("A reference is required for Matchering.").foregroundStyle(.orange).font(.caption)
-                }
-            }.padding(16).background(panel, in: RoundedRectangle(cornerRadius: 22))
-            VStack(alignment: .leading, spacing: 12) {
-                Text("Delivery").font(.headline)
-                Picker("Format", selection: $model.format) {
-                    Text("WAV").tag("wav"); Text("AIFF").tag("aiff"); Text("FLAC").tag("flac"); Text("MP3").tag("mp3"); Text("AAC / M4A").tag("aac")
-                }
-                Picker("Bit depth", selection: $model.depth) { Text("16-bit").tag(16); Text("24-bit").tag(24); Text("32-bit").tag(32) }
-                Text("Limiter and encoded-file verification remain enabled.").font(.caption).foregroundStyle(.secondary)
-            }.padding(16).background(panel, in: RoundedRectangle(cornerRadius: 22))
-            previewCard
+                    Button { activeSheet = .reference } label: {
+                        Label(model.reference?.name ?? "Choose reference track", systemImage: "music.note.list").lineLimit(1)
+                    }.buttonStyle(.bordered).disabled(model.locked)
+                    if model.reference != nil {
+                        Button("Remove reference", role: .destructive) { model.reference = nil }.font(.caption).disabled(model.locked)
+                    }
+                    if model.backend == "matchering" && model.reference == nil {
+                        Text("A reference is required for Matchering.").foregroundStyle(.orange).font(.caption)
+                    }
+                }.padding(16).background(panel, in: RoundedRectangle(cornerRadius: 22))
+                VStack(alignment: .leading, spacing: 12) {
+                    Text("Delivery").font(.headline)
+                    Picker("Format", selection: $model.format) {
+                        Text("WAV").tag("wav"); Text("AIFF").tag("aiff"); Text("FLAC").tag("flac"); Text("MP3").tag("mp3"); Text("AAC / M4A").tag("aac")
+                    }
+                    Picker("Bit depth", selection: $model.depth) { Text("16-bit").tag(16); Text("24-bit").tag(24); Text("32-bit").tag(32) }
+                    Text("Limiter and encoded-file verification remain enabled.").font(.caption).foregroundStyle(.secondary)
+                }.padding(16).background(panel, in: RoundedRectangle(cornerRadius: 22))
+            }.disabled(model.settingsLocked)
+            if model.status?.terminal == true { Text("Save and clear the Mac job before starting another. Settings remain editable.").font(.subheadline).foregroundStyle(.secondary) }
             Button { model.start(analyze: false) } label: {
                 Label("Start Mastering", systemImage: "waveform.path").font(.headline).frame(maxWidth: .infinity).padding(12)
             }.buttonStyle(.borderless).glassEffect(.regular.tint(cyan.opacity(0.25)).interactive(), in: Capsule())
-                .disabled(!model.connected || model.tracks.isEmpty || (model.backend == "matchering" && model.reference == nil))
-        }.disabled(model.locked)
+                .disabled(model.locked || !model.connected || model.tracks.isEmpty || (model.backend == "matchering" && model.reference == nil))
+        }
     }
 
     private var jobCard: some View {
@@ -1213,12 +1321,10 @@ struct WorkspaceView: View {
                 }
                 if model.completedMasterJob != nil {
                     Button("View completed masters", systemImage: "checkmark.circle") { navigate(.complete) }
-                } else {
-                    deliveryContent
                 }
                 if model.status?.terminal == true {
                     Button("Finish / clear Mac job") { clearJob = true }
-                        .font(.caption).disabled(model.busy)
+                        .font(.subheadline).disabled(model.busy || model.transfersActive)
                     Text("Download outputs before clearing the Mac job.").font(.caption).foregroundStyle(.secondary)
                 }
             } else {
@@ -1228,63 +1334,110 @@ struct WorkspaceView: View {
     }
 
     private var successPage: some View {
-        VStack(alignment: .leading, spacing: 18) {
-            VStack(spacing: 12) {
-                Image(systemName: "checkmark.circle.fill").font(.system(size: 58)).foregroundStyle(.green)
+        VStack(alignment: .leading, spacing: 20) {
+            VStack(spacing: 10) {
+                Image(systemName: "checkmark.circle.fill").font(.system(size: 50)).foregroundStyle(.green)
                 Text(model.report != nil ? "Album complete" : "Mastering complete").font(.title.bold())
-                Text("\(model.results.filter { $0.output_id != nil }.count) mastered files").font(.subheadline).foregroundStyle(.secondary)
-                Button("Back to track analysis", systemImage: "waveform") { navigate(.analyze) }
-                    .buttonStyle(.bordered)
-            }.frame(maxWidth: .infinity).padding(.vertical, 24)
-            VStack(alignment: .leading, spacing: 14) {
-                Text("Your masters").font(.headline)
-                deliveryContent
-                if model.results.contains(where: { !$0.warnings.isEmpty }) {
-                    Label("Review track analysis for delivery warnings and target differences.", systemImage: "exclamationmark.triangle")
-                        .font(.subheadline).foregroundStyle(.orange)
+                Text("\(model.results.filter { $0.output_id != nil }.count) mastered tracks").font(.body).foregroundStyle(.secondary)
+                if let report = model.report {
+                    Text("Delivered spread · " + metric(report.delivered_loudness_spread_lu, " LU")).font(.subheadline).foregroundStyle(cyan)
                 }
-                if model.status?.terminal == true {
-                    Divider()
-                    Button("Finish / clear Mac job") { clearJob = true }.disabled(model.busy)
-                    Text("Download outputs before clearing the Mac job. Saved files remain available here.").font(.caption).foregroundStyle(.secondary)
+                Button("Track analysis", systemImage: "waveform") { navigate(.analyze) }.buttonStyle(.bordered)
+            }.frame(maxWidth: .infinity).padding(.vertical, 12)
+            HStack {
+                Text("Your masters").font(.title2.bold())
+                Spacer()
+                if model.canDownload && model.deliveryFiles.contains(where: { model.exports[$0.0] == nil }) {
+                    Button { Task { await model.downloadAll() } } label: {
+                        if model.downloadingAll { ProgressView() }
+                        else { Label("Download all", systemImage: "arrow.down.to.line") }
+                    }.buttonStyle(.bordered).disabled(model.transfersActive || model.busy)
                 }
-            }.padding(16).frame(maxWidth: .infinity, alignment: .leading).background(panel, in: RoundedRectangle(cornerRadius: 22))
+            }
+            if !model.exports.isEmpty {
+                Button("Share downloaded files", systemImage: "square.and.arrow.up") {
+                    exportSheet = ExportSheet(urls: model.deliveryFiles.compactMap { model.exports[$0.0] })
+                }.buttonStyle(.bordered).disabled(sharing)
+            }
+            deliveryContent
+            if model.results.contains(where: { !$0.warnings.isEmpty }) {
+                Label("Review track analysis for delivery warnings and target differences.", systemImage: "exclamationmark.triangle")
+                    .font(.subheadline).foregroundStyle(.orange)
+            }
+            if model.status?.terminal == true {
+                Divider()
+                Button("Finish / clear Mac job") { clearJob = true }.disabled(model.busy || model.transfersActive || sharing)
+                Text("Download outputs before clearing the Mac job. Saved files remain available here.").font(.subheadline).foregroundStyle(.secondary)
+            }
         }
     }
 
     @ViewBuilder private var deliveryContent: some View {
-        if let report = model.report {
-            Text("Album verification").font(.headline)
-            Text("Delivered spread: \(metric(report.delivered_loudness_spread_lu, " LU"))").font(.subheadline).foregroundStyle(cyan)
-            ForEach(report.tracks, id: \.order) { track in
-                HStack {
-                    Text("Track \(track.order)").font(.caption)
-                    Spacer()
-                    Text("\(metric(track.assigned_target_lufs, "")) → \(metric(track.delivered_lufs, " LUFS"))").font(.caption.monospacedDigit())
+        LazyVStack(spacing: 0) {
+            ForEach(model.results) { result in
+                if let id = result.output_id, let name = result.output_name {
+                    outputRow(id: id, name: name, result: result)
+                    Divider()
                 }
             }
-            outputRow(id: "report", name: "audiomaster-album-report.json")
-        }
-        ForEach(model.results) { result in
-            if let id = result.output_id, let name = result.output_name { outputRow(id: id, name: name) }
+            if model.report != nil {
+                outputRow(id: "report", name: "audiomaster-album-report.json", result: nil)
+            }
         }
     }
 
-    @ViewBuilder private func outputRow(id: String, name: String) -> some View {
-        HStack {
-            Text(name).font(.caption).lineLimit(2)
-            Spacer()
-            if let url = model.exports[id] {
-                if id != "report" {
-                    Button { model.play(url) } label: { Image(systemName: "play.circle") }.accessibilityLabel("Play mastered audio")
-                }
-                ShareLink(item: url) { Image(systemName: "square.and.arrow.up") }.accessibilityLabel("Save or share")
-            } else if model.status != nil && !model.previewPending && (model.completedMasterJob == nil || model.completedMasterJob == model.status?.id) {
-                Button { Task { await model.download(id, name: name) } } label: { Image(systemName: "arrow.down.circle") }
-                    .disabled(model.busy).accessibilityLabel("Download")
-            } else {
-                Text("Not saved").font(.caption).foregroundStyle(.secondary)
+    private func outputRow(id: String, name: String, result: TrackResult?) -> some View {
+        let cached = model.exports[id] != nil
+        let loading = model.downloading.contains(id)
+        let available = cached || (model.canDownload && !model.busy && !model.transfersActive)
+        return HStack(spacing: 10) {
+            Button {
+                if result != nil { Task { await model.toggleOutput(id, name: name) } }
+                else { shareOutput(id, name: name) }
+            } label: {
+                HStack(spacing: 12) {
+                    Image(systemName: result == nil ? "doc.text" : "waveform")
+                        .font(.title2).foregroundStyle(model.isOutputPlaying(id) ? Color.green : cyan)
+                        .frame(width: 44, height: 52)
+                        .background(panel, in: RoundedRectangle(cornerRadius: 10))
+                    VStack(alignment: .leading, spacing: 5) {
+                        Text(result == nil ? "Album verification report" : name).font(.body.weight(.medium))
+                            .foregroundStyle(model.isOutputPlaying(id) ? Color.green : Color.primary).lineLimit(2)
+                        if let result {
+                            Text("Track \(result.index + 1) · " + metric(result.delivered?.lufs_integrated, " LUFS"))
+                                .font(.subheadline).foregroundStyle(.secondary)
+                            if let target = result.assigned_target_lufs {
+                                Text("Target " + metric(target, " LUFS")).font(.subheadline).foregroundStyle(violet)
+                            }
+                        } else { Text("JSON · loudness verification").font(.subheadline).foregroundStyle(.secondary) }
+                    }
+                    Spacer(minLength: 0)
+                }.contentShape(Rectangle())
+            }.buttonStyle(.plain).disabled(!available)
+            if loading { ProgressView().frame(width: 44, height: 44) }
+            else if !cached && model.canDownload {
+                Button { Task { await model.download(id, name: name) } } label: {
+                    Image(systemName: "arrow.down.circle").font(.title2).frame(width: 44, height: 44)
+                }.disabled(model.transfersActive || model.busy).accessibilityLabel("Download " + name)
+            } else if result != nil && cached {
+                Button { Task { await model.toggleOutput(id, name: name) } } label: {
+                    Image(systemName: model.isOutputPlaying(id) ? "pause.circle" : "play.circle")
+                        .font(.title2).frame(width: 44, height: 44)
+                }.accessibilityLabel(model.isOutputPlaying(id) ? "Pause mastered audio" : "Play mastered audio")
             }
+            Button { shareOutput(id, name: name) } label: {
+                Image(systemName: "square.and.arrow.up").font(.title3).frame(width: 44, height: 44)
+            }.disabled(sharing || !available).accessibilityLabel("Save or share " + name)
+        }.buttonStyle(.plain).padding(.vertical, 10)
+    }
+
+    private func shareOutput(_ id: String, name: String) {
+        guard !sharing, exportSheet == nil else { return }
+        if let cached = model.exports[id] { exportSheet = ExportSheet(urls: [cached]); return }
+        sharing = true
+        Task {
+            defer { sharing = false }
+            if let url = await model.download(id, name: name) { exportSheet = ExportSheet(urls: [url]) }
         }
     }
 
@@ -1303,6 +1456,7 @@ struct WaveformOverview: View {
     let position: () -> Double
     let seek: (Double) -> Void
     var height: CGFloat = 144
+    var compact = false
     var onDuration: (Double) -> Void = { _ in }
     @State private var envelope: WaveformEnvelope?
     @State private var failed = false
@@ -1365,7 +1519,7 @@ struct WaveformOverview: View {
                         Text("−" + WaveformEnvelope.timestamp(max(0, envelope.duration - time))).foregroundStyle(.secondary)
                     }.font(.caption.monospacedDigit())
                 }
-                Text("Drag to seek · segment peak & RMS in dBFS").font(.caption).foregroundStyle(.secondary)
+                if !compact { Text("Drag to seek · segment peak & RMS in dBFS").font(.caption).foregroundStyle(.secondary) }
             } else if failed {
                 Text("Waveform unavailable for this audio file.").font(.caption).foregroundStyle(.secondary)
             } else {
@@ -1399,10 +1553,9 @@ private struct StudioPlaybackDock: View {
             HStack {
                 Label(model.transportTitle(track), systemImage: "waveform").font(.caption.weight(.semibold)).foregroundStyle(cyan)
                 Spacer()
-                Text(track.name).font(.caption).lineLimit(1).foregroundStyle(.secondary)
             }
             WaveformOverview(url: model.transportURL(track), position: { model.transportPosition(track) },
-                             seek: { model.seekTransport(track, to: $0) }, height: 66,
+                             seek: { model.seekTransport(track, to: $0) }, height: 46, compact: true,
                              onDuration: { duration = $0 })
             TimelineView(.periodic(from: .now, by: 0.2)) { _ in
                 HStack(spacing: 26) {
@@ -1428,9 +1581,8 @@ private struct StudioPlaybackDock: View {
                 }.font(.title3).buttonStyle(.plain).foregroundStyle(cyan)
                     .frame(maxWidth: .infinity)
             }
-        }.padding(.horizontal, 14).padding(.vertical, 10)
-            .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 25))
-            .padding(.horizontal, 10).padding(.bottom, 5)
+        }.padding(.horizontal, 12).padding(.vertical, 8)
+            .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 20))
     }
     private func skip(_ delta: Double) {
         model.seekTransport(track, to: StudioTransport.clampedTime(model.transportPosition(track) + delta, duration: duration))
@@ -1770,13 +1922,13 @@ private struct SettingsScreen: View {
                 }
                 Stepper("Default target: \(model.target, specifier: "%.1f") LUFS", value: $model.target, in: -24 ... -5, step: 0.5)
                 Button("Save Defaults") { model.saveDefaults(); placeholder = "Mastering defaults saved." }
-            }.disabled(model.locked)
+            }.disabled(model.settingsLocked)
             Section("AI & LM Studio") {
                 Picker("Default AI provider", selection: $model.provider) {
                     Text("Ollama").tag("ollama"); Text("LM Studio").tag("lmstudio"); Text("KeyhanStudio").tag("keyhanstudio")
                     Text("OpenAI").tag("openai"); Text("Anthropic").tag("anthropic")
-                }.disabled(model.locked)
-                Button("Save AI default") { model.saveDefaults(); placeholder = "Defaults saved." }.disabled(model.locked)
+                }.disabled(model.settingsLocked)
+                Button("Save AI default") { model.saveDefaults(); placeholder = "Defaults saved." }.disabled(model.settingsLocked)
                 Text("Model selection, provider URLs and API keys are configured in the Mac’s AudioMaster settings. No API keys are transferred to iPhone.")
                     .font(.caption).foregroundStyle(.secondary)
             }
@@ -1785,6 +1937,10 @@ private struct SettingsScreen: View {
                 Button(action: openHealth) { Label("Connection Health", systemImage: "stethoscope") }
                 Text("The Mac manages GPU availability, FFmpeg and Matchering / Local ML Python paths. Check readiness in Connection Health.")
                     .font(.caption).foregroundStyle(.secondary)
+            }
+            Section("Notifications") {
+                Toggle("Job notifications", isOn: Binding(get: { model.notificationsEnabled }, set: { model.setNotifications($0) }))
+                Text("Get notified when analysis, previews or mastering finish while AudioMaster can monitor the Mac. iOS may suspend monitoring in the background.").font(.subheadline).foregroundStyle(.secondary)
             }
             Section("Privacy & data") {
                 Label("No usage statistics collected", systemImage: "hand.raised.fill").foregroundStyle(.green)
@@ -1812,8 +1968,8 @@ private struct SettingsScreen: View {
                         Spacer()
                     }.padding().navigationTitle("About")
                 }
-                LabeledContent("Version", value: Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.2.2")
-                LabeledContent("Build", value: Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "2")
+                LabeledContent("Version", value: Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.2.3")
+                LabeledContent("Build", value: Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "5")
                 Button(action: replay) { Label("Replay Introduction", systemImage: "sparkles") }
             }
             Section("Updates & feedback") {

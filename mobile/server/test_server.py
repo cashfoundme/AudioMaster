@@ -8,14 +8,17 @@ import time
 import unittest
 import urllib.error
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from server import Bridge, Handler, Server, validate, APIError, PairingWindow, persistent_token, backend_status
 
 TOKEN = "test-pairing-token-123456789"
 STUB = """
-import json, pathlib, sys
+import json, os, pathlib, sys
 a = sys.argv[1:]
+with open(os.environ["AM_TEST_CALL_LOG"], "a") as log:
+    log.write(a[0] + "\\n")
 def analysis():
     return {"metadata": {"path": "/private/location", "sample_rate": 44100, "channels": 2, "duration_secs": 2, "format": "WAV"}, "lufs_integrated": -14.0, "true_peak_db": -1.0, "frequency_bands": {}, "clipped_samples": 0}
 if a[0] == "backends":
@@ -27,16 +30,24 @@ elif a[0] == "master":
     out.write_bytes(b"mastered")
     print(json.dumps({"pre_analysis": analysis(), "post_analysis": analysis(), "warnings": []}))
 elif a[0] == "album":
+    if "--help" in a:
+        if os.environ.get("AM_TEST_ALBUM_JSON") == "1":
+            print("      --json  Print verified results")
+        sys.exit(0)
     out = pathlib.Path(a[a.index("--output-directory")+1])
     inputs = a[1:a.index("--output-directory")]
     tracks = []
+    measurements = []
     offsets = next(x for x in a if x.startswith("--track-offsets-lu=")).split("=")[1].split(",")
     for i, v in enumerate(inputs):
         fmt = next(x for x in a if x.startswith("--format=")).split("=")[1]
         target = out / (pathlib.Path(v).stem + "_mastered." + fmt)
         target.write_bytes(b"mastered")
+        measurements.append({"output_path": str(target), "pre_analysis": analysis(), "post_analysis": analysis()})
         tracks.append({"input_path": v, "output_path": str(target), "order": i + 1, "assigned_target_lufs": -14.0 + float(offsets[i]), "delivered_lufs": -14.0, "warnings": []})
     (out / "audiomaster-album-report.json").write_text(json.dumps({"album_target_lufs": -14.0, "source_median_lufs": -18.0, "delivered_loudness_spread_lu": 0, "tracks": tracks}))
+    if "--json" in a:
+        print(json.dumps({"tracks": measurements}))
 else:
     sys.exit(2)
 """
@@ -50,6 +61,8 @@ class ContractTests(unittest.TestCase):
         cli.write_text("#!" + sys.executable + "\n" + STUB)
         cli.chmod(0o700)
         self.bridge = Bridge(cli, root, TOKEN)
+        self.call_log = root / "calls.log"
+        self.bridge.env["AM_TEST_CALL_LOG"] = str(self.call_log)
         self.server = Server(("127.0.0.1", 0), Handler)
         self.server.bridge = self.bridge
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
@@ -149,6 +162,15 @@ class ContractTests(unittest.TestCase):
         self.request(f"/jobs/{job}", "DELETE")
         self.rejected(404, f"/jobs/{job}")
 
+    def test_album_json_avoids_reanalysis(self):
+        self.bridge.env["AM_TEST_ALBUM_JSON"] = "1"
+        self.test_album_offsets_and_duplicate_names()
+        self.assertEqual(self.call_log.read_text().splitlines().count("analyze"), 0)
+
+    def test_album_legacy_still_analyzes(self):
+        self.test_album_offsets_and_duplicate_names()
+        self.assertEqual(self.call_log.read_text().splitlines().count("analyze"), 4)
+
     def test_album_offsets_and_duplicate_names(self):
         job = self.create(mode="album", tracks=["same.wav", "same.wav"], offsets=[-0.5, 0.75], format="aac")
         for i in range(2):
@@ -158,7 +180,9 @@ class ContractTests(unittest.TestCase):
         self.assertEqual(final["state"], "complete")
         self.assertEqual([x["assigned_target_lufs"] for x in final["results"]], [-14.5, -13.25])
         self.assertEqual(final["report"]["tracks"][0]["input_path"], "same.wav")
-        self.assertEqual(self.request(f"/jobs/{job}/files/1", raw=True), b"mastered")
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            downloads = list(pool.map(lambda i: self.request(f"/jobs/{job}/files/{i}", raw=True), [0, 1]))
+        self.assertEqual(downloads, [b"mastered", b"mastered"])
         self.assertEqual(json.loads(self.request(f"/jobs/{job}/files/report", raw=True)), final["report"])
 
     def test_cancel_and_reference_upload(self):

@@ -2,7 +2,7 @@ name: AudioMaster Remote iOS prototype
 on:
   push:
     branches: [feat/ios-remote-mastering]
-    paths: ['mobile/**', '.github/workflows/ios-remote.yml']
+    paths: ['mobile/**', 'crates/mastering-cli/**', '.github/workflows/ios-remote.yml']
   workflow_dispatch:
 permissions:
   contents: read
@@ -23,3 +23,17 @@ jobs:
           name: AudioMasterRemote-unsigned
           path: mobile/ios/dist/AudioMasterRemote-unsigned.ipa
           if-no-files-found: error
+  test-remote-engine:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Test bridge
+        run: python3 -m unittest discover -s mobile/server -v
+      - name: Build locked CLI
+        run: cargo build -p mastering-cli --release --locked
+      - name: Verify real native pipeline
+        run: |
+          command -v ffmpeg || (sudo apt-get update && sudo apt-get install -y ffmpeg)
+          python3 mobile/server/smoke.py --cli target/release/mastering

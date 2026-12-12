@@ -52,6 +52,19 @@ Prototype limitations: no offline mastering on the phone, no stem mixing, no bac
 
 The desktop AudioMaster brand, icon, dark grid canvas and workspace controls are adapted for native iOS. Tracks scroll horizontally, the analysis panel shows sampled waveform, measured loudness, frequency bands and detailed metrics, and mastered downloads support attenuated, same-position A/B comparison. Connection Health performs authenticated CLI readiness checks and shares redacted diagnostics only on request. Settings includes saved local mastering defaults, AI provider choice, hardware guidance, onboarding replay, privacy and about information, and UI-only update/feedback actions. The Mac remains the source of provider endpoints, model selection, API keys and Python paths; they are not duplicated on the phone.
 
+## iOS interface (0.2.3)
+
+Workspace is the home for track selection, compact source waveform, monitor and analysis. Master has its own loudness, backend, album offset, delivery and level-matched A/B controls. Completed tracks appear in Workspace with tap-to-play, pause, download-all and native export. Cached files open the export sheet without another Mac download. Local notifications report observed job completion or failure while iOS allows the app to monitor the Mac; they are not APNs push notifications and cannot guarantee delivery when the app is suspended or terminated.
+
+To enable faster album processing, stop the Mac bridge, update the feature branch, and rebuild the CLI once (the launcher alone only builds a missing binary):
+
+```bash
+git pull --ff-only
+cargo build -p mastering-cli --release --locked
+```
+
+Then restart the launcher. The bridge reuses the verified pre/post analysis already produced by the album pipeline instead of launching two additional analysis commands per track. Older CLI builds remain supported via the existing fallback. Transfers are bounded to two concurrent downloads; the rendering pipeline and delivery safety checks are unchanged.
+
 ## Verification
 
 ```bash

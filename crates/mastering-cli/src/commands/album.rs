@@ -48,6 +48,10 @@ pub struct AlbumArgs {
     /// Per-track LU adjustments in input order (repeat once per track).
     #[arg(long, value_delimiter = ',')]
     pub track_offsets_lu: Vec<f64>,
+
+    /// Print machine-readable verified mastering results.
+    #[arg(long)]
+    pub json: bool,
 }
 
 pub async fn run(args: AlbumArgs) -> Result<()> {
@@ -73,12 +77,19 @@ pub async fn run(args: AlbumArgs) -> Result<()> {
         track_offsets_lu: args.track_offsets_lu,
     };
 
-    println!(
-        "\n{}  {} tracks",
-        "ALBUM MASTERING".bold().cyan(),
-        job.input_paths.len()
-    );
+    if !args.json {
+        println!(
+            "\n{}  {} tracks",
+            "ALBUM MASTERING".bold().cyan(),
+            job.input_paths.len()
+        );
+    }
     let result = album::run(&job, &config).await?;
+    if args.json {
+        let tracks: Vec<_> = result.tracks.iter().map(|track| &track.result).collect();
+        println!("{}", serde_json::to_string(&serde_json::json!({ "tracks": tracks }))?);
+        return Ok(());
+    }
 
     println!("\n{}", "Album Results".bold().green());
     println!("  Album target:      {:.1} LUFS", result.album_target_lufs);
