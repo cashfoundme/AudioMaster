@@ -43,6 +43,7 @@ final class Workspace: ObservableObject {
     @Published var status: JobStatus?
     @Published var results: [TrackResult] = []
     @Published var report: AlbumReport?
+    @Published private(set) var completedMasterJob: String?
     @Published var error: String?
     @Published var connected = false
     @Published var busy = false
@@ -99,10 +100,31 @@ final class Workspace: ObservableObject {
     var previewPosition: Double { previewPlayer ? player?.currentTime ?? 0 : savedPreviewPosition }
     var previewPlaying: Bool { previewPlayer && player?.isPlaying == true }
     private var player: AVAudioPlayer?
+    private var currentAudioURL: URL?
+    private var sourcePositions: [URL: Double] = [:]
+    func sourcePosition(_ track: ImportedTrack) -> Double {
+        if !previewPlayer && (currentAudioURL == track.url || fullComparisonTrack == track.id) {
+            return player?.currentTime ?? 0
+        }
+        return sourcePositions[track.url] ?? 0
+    }
+    func seekSource(_ track: ImportedTrack, to time: Double) {
+        sourcePositions[track.url] = time
+        if !previewPlayer && (currentAudioURL == track.url || fullComparisonTrack == track.id), let player {
+            player.currentTime = min(max(0, time), player.duration)
+        }
+    }
+    func playOriginal(_ track: ImportedTrack) {
+        play(track.url, position: sourcePosition(track))
+    }
+    func stopSource(_ track: ImportedTrack) {
+        stopPlaying()
+        sourcePositions[track.url] = 0
+    }
     private var comparisonPlayers: [String: AVAudioPlayer] = [:]
     private var comparisonKey: String?
     private var fullComparisonTrack: UUID?
-    var fullComparisonPosition: Double { fullComparisonTrack == selected ? player?.currentTime ?? 0 : 0 }
+    var fullComparisonPosition: Double { tracks.first(where: { $0.id == selected }).map { sourcePosition($0) } ?? 0 }
     var fullComparisonPlaying: Bool { fullComparisonTrack == selected && player?.isPlaying == true }
     private var activeID: String?
     private var activeAPI: RemoteAPI?
@@ -195,7 +217,7 @@ final class Workspace: ObservableObject {
         maxOffset = 1.5; albumMode = true; saveDefaults()
     }
     var diagnostics: String {
-        let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.2.1"
+        let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.2.2"
         let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "3"
         let checkTime = checkedAt.map { ISO8601DateFormatter().string(from: $0) } ?? "Never"
         let transport = URLComponents(string: address)?.scheme == "https" ? "HTTPS" : (address.isEmpty ? "Not set" : "HTTP (private LAN/VPN)")
@@ -257,6 +279,7 @@ final class Workspace: ObservableObject {
                 }
                 results = []
                 report = nil
+                completedMasterJob = nil
                 record("Import staged \(staged.count) item(s) successfully")
                 message = asReference ? "Reference imported" : "Imported \(staged.count) audio file\(staged.count == 1 ? "" : "s")"
             } catch {
@@ -269,11 +292,11 @@ final class Workspace: ObservableObject {
     func deleteTracks(at offsets: IndexSet) {
         guard !locked else { return }
         stopPlaying()
-        for i in offsets { try? FileManager.default.removeItem(at: tracks[i].url.deletingLastPathComponent()) }
+        for i in offsets { sourcePositions.removeValue(forKey: tracks[i].url); try? FileManager.default.removeItem(at: tracks[i].url.deletingLastPathComponent()) }
         tracks.remove(atOffsets: offsets)
         if let preview, !tracks.contains(where: { $0.id == preview.trackID }) { clearPreview() }
         if !tracks.contains(where: { $0.id == selected }) { selected = tracks.first?.id }
-        results = []; report = nil
+        results = []; report = nil; completedMasterJob = nil
     }
     var locked: Bool { importing || busy || activeID != nil }
     var selectedResult: TrackResult? {
@@ -290,6 +313,7 @@ final class Workspace: ObservableObject {
         record("Job requested: " + operation)
         stopPlaying()
         if !renderPreview {
+            completedMasterJob = nil
             results = []
             report = nil
             exports = [:]
@@ -388,6 +412,9 @@ final class Workspace: ObservableObject {
                 }
                 results = value.results
                 report = value.report
+                if AnalysisPresentation.completedMaster(state: value.state, outputCount: value.results.filter { $0.output_id != nil }.count) {
+                    completedMasterJob = id
+                }
                 if value.state == "failed" { error = value.message }
                 if value.state == "complete", !value.results.isEmpty,
                    value.results.allSatisfy({ $0.output_id == nil }) {
@@ -445,6 +472,7 @@ final class Workspace: ObservableObject {
             stopPlaying()
             try AVAudioSession.sharedInstance().setCategory(.playback)
             player = try AVAudioPlayer(contentsOf: url)
+            currentAudioURL = url
             player?.volume = volume
             if let player { player.currentTime = min(max(0, position), player.duration) }
             player?.prepareToPlay()
@@ -506,7 +534,7 @@ final class Workspace: ObservableObject {
     func pausePreview() { if previewPlayer { player?.pause(); playing = false } }
     func pauseFullComparison() { if fullComparisonTrack == selected { player?.pause(); playing = false } }
     func seekFullComparison(_ time: Double) {
-        if fullComparisonTrack == selected, let player { player.currentTime = min(max(0, time), player.duration) }
+        if let track = tracks.first(where: { $0.id == selected }) { seekSource(track, to: time) }
     }
     func seekPreview(_ time: Double) {
         guard let preview else { return }
@@ -515,6 +543,10 @@ final class Workspace: ObservableObject {
     }
     func stopPlaying() {
         if previewPlayer { savedPreviewPosition = player?.currentTime ?? 0 }
+        else if let track = tracks.first(where: { $0.id == fullComparisonTrack || $0.url == currentAudioURL }), let player {
+            sourcePositions[track.url] = player.currentTime
+        }
+        currentAudioURL = nil
         previewPlayer = false
         fullComparisonTrack = nil
         for comparison in comparisonPlayers.values { comparison.stop() }
@@ -587,6 +619,7 @@ struct WorkspaceView: View {
     @State private var activeSheet: WorkspaceSheet?
     @State private var tab = 0
     @State private var clearJob = false
+    @State private var showSuccess = false
     @State private var showIntroduction = false
     @AppStorage("hasSeenIntroduction") private var seenIntroduction = false
     @State private var healthTab = false
@@ -598,12 +631,17 @@ struct WorkspaceView: View {
             NavigationStack {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 18) {
-                        if model.tracks.isEmpty { emptyState } else { hero; trackList; analysisCard }
-                        jobCard
+                        if showSuccess && model.completedMasterJob != nil {
+                            successPage
+                        } else {
+                            if model.tracks.isEmpty { emptyState } else { hero; trackList; analysisCard }
+                            jobCard
+                        }
                     }.padding(16)
                 }
+                .id(showSuccess && model.completedMasterJob != nil)
                 .background(StudioGrid())
-                .navigationTitle(model.tracks.isEmpty ? "" : "AudioMaster")
+                .navigationTitle(showSuccess && model.completedMasterJob != nil ? "Results" : model.tracks.isEmpty ? "" : "AudioMaster")
                 .toolbar {
                     ToolbarItem(placement: .topBarLeading) {
                         Button { activeSheet = .settings } label: { Image(systemName: "gearshape") }.accessibilityLabel("Settings")
@@ -629,6 +667,10 @@ struct WorkspaceView: View {
             .tabItem { Label("Master", systemImage: "slider.horizontal.3") }.tag(1)
             NavigationStack { DeviceSetupView(model: model, health: $healthTab) }
             .tabItem { Label("Mac", systemImage: "desktopcomputer") }.tag(2)
+        }
+        .onChange(of: model.completedMasterJob) { _, id in
+            showSuccess = id != nil
+            if id != nil { tab = 0 }
         }
         .task { await model.reconnect(); if !seenIntroduction { showIntroduction = true } }
         .sheet(item: $activeSheet) { sheet in
@@ -760,8 +802,8 @@ struct WorkspaceView: View {
                     Text(track.name).font(.subheadline.weight(.semibold)).lineLimit(1)
                     if let result {
                         Text("READY · " + metric(result.delivered?.lufs_integrated ?? result.source?.lufs_integrated, " LUFS"))
-                            .font(.caption2.monospacedDigit()).foregroundStyle(cyan)
-                    } else { Text("PENDING").font(.caption2).foregroundStyle(.secondary) }
+                            .font(.caption.monospacedDigit()).foregroundStyle(cyan)
+                    } else { Text("PENDING").font(.caption).foregroundStyle(.secondary) }
                 }
                 Spacer(minLength: 0)
             }.padding(12).frame(width: 220, alignment: .leading)
@@ -769,7 +811,7 @@ struct WorkspaceView: View {
                 .overlay { RoundedRectangle(cornerRadius: 13).stroke(selected ? cyan : cyan.opacity(0.1), lineWidth: selected ? 1.5 : 1) }
         }.buttonStyle(.plain)
         .contextMenu {
-            Button("Play original", systemImage: "play") { model.play(track.url) }
+            Button("Play original", systemImage: "play") { model.playOriginal(track) }
             Button("Remove", systemImage: "trash", role: .destructive) { model.deleteTracks(at: IndexSet(integer: index)) }.disabled(model.locked)
         }
     }
@@ -780,12 +822,13 @@ struct WorkspaceView: View {
                 Text("Track analysis").font(.headline)
                 Spacer()
                 if let track = model.tracks.first(where: { $0.id == model.selected }) {
-                    Button { model.play(track.url) } label: { Image(systemName: "play.circle") }.accessibilityLabel("Play original")
-                    Button { model.stopPlaying() } label: { Image(systemName: "stop.circle") }.accessibilityLabel("Stop playback")
+                    Button { model.playOriginal(track) } label: { Image(systemName: "play.circle") }.accessibilityLabel("Play original")
+                    Button { model.stopSource(track) } label: { Image(systemName: "stop.circle") }.accessibilityLabel("Stop playback")
                 }
             }
             if let track = model.tracks.first(where: { $0.id == model.selected }) {
-                WaveformOverview(url: track.url)
+                WaveformOverview(url: track.url, position: { model.sourcePosition(track) }, seek: { model.seekSource(track, to: $0) })
+                    .id(track.id)
             }
             previewCard
             if let result = model.selectedResult, let source = result.source {
@@ -793,7 +836,7 @@ struct WorkspaceView: View {
                 loudnessMeters(source)
                 spectrum(source)
                 LazyVGrid(columns: [GridItem(.adaptive(minimum: 110), spacing: 10)], spacing: 10) {
-                    metricCard("LUFS Integrated", source.lufs_integrated, result.delivered?.lufs_integrated, "")
+                    metricCard("LUFS Integrated", source.lufs_integrated, result.delivered?.lufs_integrated, " LUFS", target: result.assigned_target_lufs)
                     metricCard("True peak", source.true_peak_db, result.delivered?.true_peak_db, " dBTP")
                     metricCard("LUFS short-term", source.lufs_short_term_max, result.delivered?.lufs_short_term_max, "")
                     metricCard("RMS", source.rms_db, result.delivered?.rms_db, " dB")
@@ -858,19 +901,16 @@ struct WorkspaceView: View {
                     }
                 }
             }
-        }.padding(12).background(canvasColor, in: RoundedRectangle(cornerRadius: 12))
+        }.padding(12).overlay { RoundedRectangle(cornerRadius: 12).strokeBorder(.white.opacity(0.12)) }
     }
     private func metric(_ value: Double?, _ suffix: String) -> String {
         guard let value, value.isFinite else { return "—" }
         return String(format: "%.1f", value) + suffix
     }
-    private func metricCard(_ label: String, _ before: Double?, _ after: Double?, _ suffix: String) -> some View {
-        VStack(alignment: .leading, spacing: 5) {
-            Text(label).font(.caption2).foregroundStyle(.secondary).lineLimit(1)
-            Text(metric(before, suffix)).font(.subheadline.monospacedDigit()).foregroundStyle(cyan)
-            if let after { Text("→ " + metric(after, suffix)).font(.caption.monospacedDigit()).foregroundStyle(.green) }
-        }.padding(10).frame(maxWidth: .infinity, alignment: .leading).background(canvasColor.opacity(0.65), in: RoundedRectangle(cornerRadius: 12))
+    private func metricCard(_ label: String, _ before: Double?, _ after: Double?, _ suffix: String, target: Double? = nil) -> some View {
+        MetricTile(label: label, before: before, after: after, suffix: suffix, target: target)
     }
+
     private func loudnessMeters(_ a: Analysis) -> some View {
         VStack(alignment: .leading, spacing: 7) {
             meter("Integrated", a.lufs_integrated)
@@ -881,10 +921,10 @@ struct WorkspaceView: View {
     }
     private func meter(_ label: String, _ value: Double?) -> some View {
         HStack(spacing: 8) {
-            Text(label).font(.caption2).frame(width: 85, alignment: .leading)
+            Text(label).font(.caption).frame(width: 100, alignment: .leading)
             GeometryReader { geo in
                 ZStack(alignment: .leading) {
-                    Capsule().fill(canvasColor)
+                    Capsule().fill(.white.opacity(0.10))
                     if let value, value.isFinite {
                         Capsule().fill(value > -6 ? Color.orange : Color.green)
                             .frame(width: geo.size.width * CGFloat(max(0, min(1, (value + 60) / 60))))
@@ -901,10 +941,10 @@ struct WorkspaceView: View {
                 ForEach(["sub_bass", "bass", "low_mid", "mid", "upper_mid", "presence", "brilliance"], id: \.self) { key in
                     let db = analysis.frequency_bands[key] ?? nil
                     VStack(spacing: 4) {
-                        Text(metric(db, "")).font(.system(size: 9).monospacedDigit()).lineLimit(1)
+                        Text(metric(db, "")).font(.caption2.monospacedDigit()).lineLimit(1)
                         RoundedRectangle(cornerRadius: 4).fill(spectrumColor(key))
                             .frame(height: CGFloat(max(3, min(70, ((db ?? -60) + 60) / 60 * 70))))
-                        Text(key.replacingOccurrences(of: "_", with: " ")).font(.system(size: 8)).lineLimit(1).minimumScaleFactor(0.5)
+                        Text(["sub_bass": "Sub", "low_mid": "Low mid", "upper_mid": "High mid", "brilliance": "Air"][key] ?? key.capitalized).font(.caption2).lineLimit(2).multilineTextAlignment(.center).accessibilityLabel(key.replacingOccurrences(of: "_", with: " "))
                     }.frame(maxWidth: .infinity)
                 }
             }
@@ -1022,30 +1062,63 @@ struct WorkspaceView: View {
                 if !model.busy && !model.importing && (model.status?.terminal != true || model.previewPending) && model.locked {
                     Button("Resume status") { model.resume() }
                 }
-                if let report = model.report {
-                    Text("Album verification").font(.headline)
-                    Text("Delivered spread: \(metric(report.delivered_loudness_spread_lu, " LU"))").font(.subheadline).foregroundStyle(cyan)
-                    ForEach(report.tracks, id: \.order) { track in
-                        HStack {
-                            Text("Track \(track.order)").font(.caption)
-                            Spacer()
-                            Text("\(metric(track.assigned_target_lufs, "")) → \(metric(track.delivered_lufs, " LUFS"))").font(.caption.monospacedDigit())
-                        }
-                    }
-                    if model.status != nil || model.exports["report"] != nil { outputRow(id: "report", name: "audiomaster-album-report.json") }
-                }
-                ForEach(model.results) { result in
-                    if let id = result.output_id, let name = result.output_name, model.status != nil || model.exports[id] != nil { outputRow(id: id, name: name) }
+                if model.completedMasterJob != nil {
+                    Button("View completed masters", systemImage: "checkmark.circle") { showSuccess = true; tab = 0 }
+                } else {
+                    deliveryContent
                 }
                 if model.status?.terminal == true {
                     Button("Finish / clear Mac job") { clearJob = true }
                         .font(.caption).disabled(model.busy)
-                    Text("Download outputs before clearing the Mac job.").font(.caption2).foregroundStyle(.secondary)
+                    Text("Download outputs before clearing the Mac job.").font(.caption).foregroundStyle(.secondary)
                 }
             } else {
                 Text("Mac processes audio; the phone controls and verifies delivery.").font(.caption).foregroundStyle(.secondary)
             }
         }.padding(16).frame(maxWidth: .infinity, alignment: .leading).background(panel, in: RoundedRectangle(cornerRadius: 22))
+    }
+
+    private var successPage: some View {
+        VStack(alignment: .leading, spacing: 18) {
+            VStack(spacing: 12) {
+                Image(systemName: "checkmark.circle.fill").font(.system(size: 58)).foregroundStyle(.green)
+                Text(model.report != nil ? "Album complete" : "Mastering complete").font(.title.bold())
+                Text("\(model.results.filter { $0.output_id != nil }.count) mastered files").font(.subheadline).foregroundStyle(.secondary)
+                Button("Back to track analysis", systemImage: "waveform") { showSuccess = false }
+                    .buttonStyle(.bordered)
+            }.frame(maxWidth: .infinity).padding(.vertical, 24)
+            VStack(alignment: .leading, spacing: 14) {
+                Text("Your masters").font(.headline)
+                deliveryContent
+                if model.results.contains(where: { !$0.warnings.isEmpty }) {
+                    Label("Review track analysis for delivery warnings and target differences.", systemImage: "exclamationmark.triangle")
+                        .font(.subheadline).foregroundStyle(.orange)
+                }
+                if model.status?.terminal == true {
+                    Divider()
+                    Button("Finish / clear Mac job") { clearJob = true }.disabled(model.busy)
+                    Text("Download outputs before clearing the Mac job. Saved files remain available here.").font(.caption).foregroundStyle(.secondary)
+                }
+            }.padding(16).frame(maxWidth: .infinity, alignment: .leading).background(panel, in: RoundedRectangle(cornerRadius: 22))
+        }
+    }
+
+    @ViewBuilder private var deliveryContent: some View {
+        if let report = model.report {
+            Text("Album verification").font(.headline)
+            Text("Delivered spread: \(metric(report.delivered_loudness_spread_lu, " LU"))").font(.subheadline).foregroundStyle(cyan)
+            ForEach(report.tracks, id: \.order) { track in
+                HStack {
+                    Text("Track \(track.order)").font(.caption)
+                    Spacer()
+                    Text("\(metric(track.assigned_target_lufs, "")) → \(metric(track.delivered_lufs, " LUFS"))").font(.caption.monospacedDigit())
+                }
+            }
+            outputRow(id: "report", name: "audiomaster-album-report.json")
+        }
+        ForEach(model.results) { result in
+            if let id = result.output_id, let name = result.output_name { outputRow(id: id, name: name) }
+        }
     }
 
     @ViewBuilder private func outputRow(id: String, name: String) -> some View {
@@ -1057,9 +1130,11 @@ struct WorkspaceView: View {
                     Button { model.play(url) } label: { Image(systemName: "play.circle") }.accessibilityLabel("Play mastered audio")
                 }
                 ShareLink(item: url) { Image(systemName: "square.and.arrow.up") }.accessibilityLabel("Save or share")
-            } else {
+            } else if model.status != nil && !model.previewPending && (model.completedMasterJob == nil || model.completedMasterJob == model.status?.id) {
                 Button { Task { await model.download(id, name: name) } } label: { Image(systemName: "arrow.down.circle") }
                     .disabled(model.busy).accessibilityLabel("Download")
+            } else {
+                Text("Not saved").font(.caption).foregroundStyle(.secondary)
             }
         }
     }
@@ -1073,60 +1148,143 @@ struct WorkspaceView: View {
 }
 
 
-/// A sampled overview of the actual local source audio, not a fabricated waveform.
+/// Measured local source waveform; segment values are sample statistics, not LUFS.
 struct WaveformOverview: View {
     let url: URL
-    @State private var values: [Float] = []
+    let position: () -> Double
+    let seek: (Double) -> Void
+    @State private var envelope: WaveformEnvelope?
+    @State private var failed = false
+    @State private var scrubTime: Double?
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            if !values.isEmpty {
-                Canvas { context, size in
-                    let spacing = size.width / CGFloat(values.count)
-                    var path = Path()
-                    for (index, value) in values.enumerated() {
-                        let height = max(1, CGFloat(value) * size.height)
-                        let x = CGFloat(index) * spacing
-                        path.move(to: CGPoint(x: x, y: (size.height - height) / 2))
-                        path.addLine(to: CGPoint(x: x, y: (size.height + height) / 2))
+        VStack(alignment: .leading, spacing: 7) {
+            if let envelope {
+                TimelineView(.periodic(from: .now, by: 0.15)) { _ in
+                    let time = min(envelope.duration, max(0, scrubTime ?? position()))
+                    GeometryReader { geo in
+                        let x = CGFloat(time / envelope.duration) * geo.size.width
+                        ZStack(alignment: .leading) {
+                            Canvas { context, size in
+                                let spacing = size.width / CGFloat(envelope.bins.count)
+                                for (index, bin) in envelope.bins.enumerated() {
+                                    let height = max(1, CGFloat(min(1, bin.peak)) * size.height)
+                                    let px = (CGFloat(index) + 0.5) * spacing
+                                    var bar = Path()
+                                    bar.move(to: CGPoint(x: px, y: (size.height - height) / 2))
+                                    bar.addLine(to: CGPoint(x: px, y: (size.height + height) / 2))
+                                    context.stroke(bar, with: .color(px <= x ? cyan : cyan.opacity(0.52)), lineWidth: 0.9)
+                                }
+                            }
+                            Rectangle().fill(.white).frame(width: 2).offset(x: min(max(0, x), max(0, geo.size.width - 2)))
+                            if scrubTime != nil {
+                                VStack {
+                                    HStack(spacing: 10) {
+                                        Text(WaveformEnvelope.timestamp(time)).foregroundStyle(cyan)
+                                        let bin = envelope.bin(at: time)
+                                        Text("Peak " + level(bin.peakDB)).foregroundStyle(bin.peak >= 1 ? Color.orange : Color.primary)
+                                        Text("RMS " + level(bin.rmsDB)).foregroundStyle(violet)
+                                    }.font(.caption.monospacedDigit()).padding(10)
+                                        .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 18))
+                                    Spacer()
+                                }.frame(maxWidth: .infinity)
+                                    .allowsHitTesting(false)
+                            }
+                        }
+                        .contentShape(Rectangle())
+                        .gesture(DragGesture(minimumDistance: 0).onChanged { value in
+                            let t = min(1, max(0, Double(value.location.x / max(1, geo.size.width)))) * envelope.duration
+                            scrubTime = t
+                            seek(t)
+                        }.onEnded { _ in scrubTime = nil })
+                    }.frame(height: 144)
+                    .accessibilityLabel("Source waveform")
+                    .accessibilityValue(WaveformEnvelope.timestamp(time))
+                    .accessibilityAdjustableAction { direction in
+                        switch direction {
+                        case .increment: seek(min(envelope.duration, time + 5))
+                        case .decrement: seek(max(0, time - 5))
+                        @unknown default: break
+                        }
                     }
-                    context.stroke(path, with: .color(cyan), lineWidth: 0.9)
-                    var center = Path()
-                    center.move(to: CGPoint(x: 0, y: size.height / 2))
-                    center.addLine(to: CGPoint(x: size.width, y: size.height / 2))
-                    context.stroke(center, with: .color(cyan.opacity(0.15)))
-                }.frame(height: 144).background(canvasColor)
-                Text("Sampled source waveform").font(.caption2).foregroundStyle(.secondary)
+                    HStack {
+                        Text(WaveformEnvelope.timestamp(time)).foregroundStyle(cyan)
+                        Spacer()
+                        Text(WaveformEnvelope.timestamp(envelope.duration)).foregroundStyle(.secondary)
+                    }.font(.caption.monospacedDigit())
+                }
+                Text("Drag to seek · segment peak & RMS in dBFS").font(.caption).foregroundStyle(.secondary)
+            } else if failed {
+                Text("Waveform unavailable for this audio file.").font(.caption).foregroundStyle(.secondary)
+            } else {
+                ProgressView("Reading waveform…").font(.caption).frame(maxWidth: .infinity, minHeight: 80)
             }
         }.task(id: url) {
-            values = []
+            envelope = nil; failed = false; scrubTime = nil
             let input = url
-            let samples = await Task.detached(priority: .utility) { Self.sample(input) }.value
-            if !Task.isCancelled { values = samples }
+            let worker = Task.detached(priority: .utility) { try WaveformEnvelope.read(input) }
+            do {
+                let value = try await withTaskCancellationHandler(operation: { try await worker.value }, onCancel: { worker.cancel() })
+                if !Task.isCancelled { envelope = value }
+            } catch {
+                if !Task.isCancelled { failed = true }
+            }
         }
     }
-    nonisolated private static func sample(_ url: URL) -> [Float] {
-        guard let file = try? AVAudioFile(forReading: url, commonFormat: .pcmFormatFloat32, interleaved: false),
-              file.length > 0, let buffer = AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: 1024) else { return [] }
-        var peaks: [Float] = []
-        for i in 0..<360 {
-            let position = AVAudioFramePosition(Double(file.length - 1) * Double(i) / 360.0)
-            file.framePosition = position
-            let frames = AVAudioFrameCount(min(1024, file.length - position))
-            guard frames > 0, (try? file.read(into: buffer, frameCount: frames)) != nil,
-                  let data = buffer.floatChannelData else { return [] }
-            var peak: Float = 0
-            for channel in 0..<Int(buffer.format.channelCount) {
-                for frame in 0..<Int(buffer.frameLength) {
-                    let value = abs(data[channel][frame])
-                    if value.isFinite { peak = max(peak, value) }
-                }
-            }
-            peaks.append(min(1, peak))
-        }
-        return peaks
+    private func level(_ value: Double?) -> String {
+        value.map { String(format: "%.1f", $0) } ?? "−∞"
     }
 }
 
+private struct MetricTile: View {
+    let label: String
+    let before: Double?
+    let after: Double?
+    let suffix: String
+    let target: Double?
+    @State private var explain = false
+
+    var body: some View {
+        Button { explain = true } label: {
+            VStack(alignment: .leading, spacing: 5) {
+                HStack(alignment: .top, spacing: 4) {
+                    Text(label).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 0)
+                    Image(systemName: "info.circle").font(.caption).foregroundStyle(cyan.opacity(0.8))
+                }
+                Text(formatted(before)).font(.subheadline.monospacedDigit()).foregroundStyle(cyan)
+                if let after { Text("→ " + formatted(after)).font(.caption.monospacedDigit()).foregroundStyle(.green) }
+            }.padding(10).frame(maxWidth: .infinity, alignment: .leading)
+                .overlay { RoundedRectangle(cornerRadius: 12).strokeBorder(.white.opacity(0.12)) }
+        }.buttonStyle(.plain)
+        .accessibilityHint("Show explanation and interpretation")
+        .popover(isPresented: $explain) {
+            VStack(alignment: .leading, spacing: 12) {
+                HStack {
+                    Text(label).font(.headline)
+                    Spacer()
+                    Button { explain = false } label: { Image(systemName: "xmark.circle.fill") }.accessibilityLabel("Close explanation")
+                }
+                Text(AnalysisPresentation.explanation(label)).font(.subheadline).foregroundStyle(.secondary)
+                if let before, before.isFinite {
+                    Text("Original · " + formatted(before)).font(.subheadline.weight(.semibold)).foregroundStyle(cyan)
+                    Text(AnalysisPresentation.meaning(label, before, target: target)).font(.subheadline)
+                }
+                if let after, after.isFinite {
+                    Divider()
+                    Text("Mastered · " + formatted(after)).font(.subheadline.weight(.semibold)).foregroundStyle(.green)
+                    Text(AnalysisPresentation.meaning(label, after, target: target)).font(.subheadline)
+                }
+            }.padding(18).frame(idealWidth: 290, maxWidth: 320)
+                .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 24))
+                .presentationCompactAdaptation(.popover)
+        }
+    }
+    private func formatted(_ value: Double?) -> String {
+        guard let value, value.isFinite else { return "—" }
+        return String(format: "%.1f", value) + suffix
+    }
+}
 
 private struct StudioGrid: View {
     var body: some View {
@@ -1216,7 +1374,7 @@ private struct DeviceSetupView: View {
                                 Image(systemName: "laptopcomputer").foregroundStyle(cyan)
                                 VStack(alignment: .leading) {
                                     Text(mac.name).font(.subheadline.weight(.semibold))
-                                    Text(mac.address).font(.caption2).foregroundStyle(.secondary)
+                                    Text(mac.address).font(.caption).foregroundStyle(.secondary)
                                 }
                                 Spacer()
                                 if chosen == mac { Image(systemName: "checkmark.circle.fill").foregroundStyle(cyan) }
@@ -1419,7 +1577,7 @@ private struct SettingsScreen: View {
                         Spacer()
                     }.padding().navigationTitle("About")
                 }
-                LabeledContent("Version", value: Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.2.1")
+                LabeledContent("Version", value: Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.2.2")
                 LabeledContent("Build", value: Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "2")
                 Button(action: replay) { Label("Replay Introduction", systemImage: "sparkles") }
             }
@@ -1461,7 +1619,7 @@ private struct IntroductionView: View {
     var body: some View {
         VStack(spacing: 20) {
             HStack {
-                Text("AUDIO MASTER / REMOTE").font(.caption2.weight(.semibold)).tracking(3).foregroundStyle(.secondary)
+                Text("AUDIO MASTER / REMOTE").font(.caption.weight(.semibold)).tracking(3).foregroundStyle(.secondary)
                 Spacer()
                 Button("Skip") { complete() }.font(.subheadline)
             }.padding(.top, 12)

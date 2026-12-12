@@ -50,6 +50,29 @@ struct ImportTests {
         try require(PreviewAudio.excerpt(excerpt, in: staging).pathExtension == "wav", "Preview accepts WAV")
         try require(PreviewAudio.gain(loudness: -10, other: -20) < 0.32, "Attenuate louder side")
         try require(PreviewAudio.gain(loudness: -20, other: -10) == 1, "Do not boost quieter side")
+        let measured = input.appendingPathComponent("Two amplitudes.wav")
+        do {
+            let writer = try AVAudioFile(forWriting: measured, settings: format.settings)
+            let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 16000)!
+            buffer.frameLength = 16000
+            let data = buffer.floatChannelData![0]
+            data.initialize(repeating: 0.25, count: 8000)
+            data.advanced(by: 8000).initialize(repeating: 0.5, count: 8000)
+            try writer.write(from: buffer)
+        }
+        let wave = try WaveformEnvelope.read(measured, count: 2)
+        try require(wave.bins.count == 2 && wave.duration == 2, "Full waveform duration and bin count")
+        try require(abs((wave.bin(at: 0.5).peakDB ?? 0) + 12.0412) < 0.01, "First segment peak")
+        try require(abs((wave.bin(at: 1.5).rmsDB ?? 0) + 6.0206) < 0.01, "Second segment RMS")
+        try require(wave.bin(at: -2).peak == wave.bins[0].peak && wave.bin(at: 3).peak == wave.bins[1].peak, "Scrub bounds")
+        try require(WaveformEnvelope.timestamp(65.5) == "1:05.5", "Timestamp formatting")
+        try require(AnalysisPresentation.meaning("PLR", 14.3).contains("14.3"), "PLR explains actual value")
+        try require(AnalysisPresentation.meaning("True peak", 0.6).contains("clipping is possible"), "Positive true-peak warning")
+        try require(AnalysisPresentation.meaning("RMS", .nan) == "Measurement unavailable.", "Missing metric")
+        try require(AnalysisPresentation.completedMaster(state: "complete", outputCount: 2), "Album completion")
+        try require(!AnalysisPresentation.completedMaster(state: "complete", outputCount: 0), "Analysis must not navigate to mastering results")
+        try require(!AnalysisPresentation.completedMaster(state: "failed", outputCount: 1), "Partial failure must not navigate to success")
+        print("Analysis presentation tests passed: measured waveform, scrub bounds, interpretations, completion routing.")
         print("Import and preview tests passed: ordered M4A/FLAC, source preservation, duplicates, atomic failures, limits and empty selections.")
     }
 
