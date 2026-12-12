@@ -2,6 +2,7 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 command -v xcodebuild >/dev/null || { echo "Xcode 26 or later on macOS is required." >&2; exit 1; }
+python3 check-mastering-contract.py
 build_dir="$(mktemp -d)"
 trap 'rm -rf "$build_dir"' EXIT
 xcrun --sdk macosx swiftc -swift-version 5 AudioMasterRemote/AudioImport.swift AudioMasterRemote/AnalysisPresentation.swift tests/ImportTests.swift -o "$build_dir/test-import"

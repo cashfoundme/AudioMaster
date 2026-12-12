@@ -136,3 +136,63 @@ enum StudioTransport {
         return min(duration, max(0, time))
     }
 }
+
+
+/// Advisory only: mirrors the existing Mac album target contract. No DSP, API
+/// key or network request; rendered audio is still measured by the Mac.
+enum MasteringGuidance {
+    // BEGIN GENERATED CORE RANGES
+    static let targetRange = -24.0 ... -5.0
+    static let relativeRange = 0.0 ... 3.0
+    static let manualRange = -3.0 ... 3.0
+    // END GENERATED CORE RANGES
+    static let balancedTarget = -12.0
+    static let balancedOffset = 1.0
+    static let advisoryCeiling = -2.0
+    static let advisoryMaximumBoost = 6.0
+
+    struct TrackAdvice {
+        let source: Double
+        let assigned: Double
+        let requestedGain: Double
+        let headroom: Double
+        let suggestedGain: Double
+        let suggestedTarget: Double
+        var constrained: Bool { suggestedGain < requestedGain - 0.005 }
+        var direction: String {
+            if requestedGain < -0.05 { return "Attenuation recommended" }
+            if requestedGain > 0.05 { return "Amplification recommended" }
+            return "Near your target"
+        }
+    }
+
+    static func albumBase(source: Double, allSources: [Double], target: Double, limit: Double) -> Double? {
+        guard source.isFinite, targetRange.contains(target), relativeRange.contains(limit),
+              allSources.count >= 2, allSources.allSatisfy({ $0.isFinite }) else { return nil }
+        let values = allSources.sorted()
+        let middle = values.count / 2
+        let median = values.count % 2 == 0 ? (values[middle - 1] + values[middle]) / 2 : values[middle]
+        return target + min(limit, max(-limit, source - median))
+    }
+
+    static func assignedTarget(base: Double, manualOffset: Double) -> Double {
+        min(targetRange.upperBound, max(targetRange.lowerBound, base + manualOffset))
+    }
+
+    static func advice(source: Double?, peak: Double?, assigned: Double) -> TrackAdvice? {
+        guard let source, let peak, source.isFinite, peak.isFinite, targetRange.contains(assigned) else { return nil }
+        let requested = assigned - source
+        let headroom = advisoryCeiling - peak
+        let suggested = min(requested, advisoryMaximumBoost, headroom)
+        return TrackAdvice(source: source, assigned: assigned, requestedGain: requested, headroom: headroom,
+                           suggestedGain: suggested, suggestedTarget: source + suggested)
+    }
+
+    /// Round down, never toward an unsafe louder value. An unattainable
+    /// recommendation remains advisory rather than silently clamping upward.
+    static func applicableValue(_ value: Double, step: Double, range: ClosedRange<Double>) -> Double? {
+        guard value.isFinite, step.isFinite, step > 0 else { return nil }
+        let rounded = floor((value + 1e-9) / step) * step
+        return range.contains(rounded) ? rounded : nil
+    }
+}

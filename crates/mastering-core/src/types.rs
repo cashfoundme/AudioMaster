@@ -6,6 +6,14 @@
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
+/// Mastering target bounds shared by desktop/CLI and the remote iOS guidance.
+pub const TARGET_LUFS_MIN: f64 = -24.0;
+pub const TARGET_LUFS_MAX: f64 = -5.0;
+pub const ALBUM_RELATIVE_OFFSET_MIN: f64 = 0.0;
+pub const ALBUM_RELATIVE_OFFSET_MAX: f64 = 3.0;
+pub const ALBUM_MANUAL_OFFSET_MIN: f64 = -3.0;
+pub const ALBUM_MANUAL_OFFSET_MAX: f64 = 3.0;
+
 /// Metadata about an audio file.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AudioMetadata {

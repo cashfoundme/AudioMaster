@@ -8,6 +8,7 @@ use crate::config::Config;
 use crate::error::MasteringError;
 use crate::types::{
     AiProvider, AudioAnalysis, AudioFormat, Backend, MasteringResult, MasteringWarning, Preset,
+    TARGET_LUFS_MAX, TARGET_LUFS_MIN,
 };
 
 /// Safety ceiling for pathological inputs. Long-form jobs above the in-memory
@@ -242,7 +243,7 @@ pub async fn run_with_control_and_policy(
         .or_else(|| job.preset.map(|p| p.target_lufs()))
         .unwrap_or(config.general.target_lufs);
     anyhow::ensure!(
-        target_lufs.is_finite() && (-24.0..=-5.0).contains(&target_lufs),
+        target_lufs.is_finite() && (TARGET_LUFS_MIN..=TARGET_LUFS_MAX).contains(&target_lufs),
         "Target loudness must be between -24 and -5 LUFS"
     );
 

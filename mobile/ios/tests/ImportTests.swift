@@ -86,6 +86,25 @@ struct ImportTests {
         try require(StudioTransport.clampedTime(-10, duration: 30) == 0, "Skip clamps to start")
         try require(StudioTransport.clampedTime(31, duration: 30) == 30, "Skip clamps to end")
         try require(StudioTransport.clampedTime(.nan, duration: 30) == 0, "Non-finite seek rejected")
+        // Mirror the Mac's median, bounded source offset, manual offset, and final clamp.
+        let base = MasteringGuidance.albumBase(source: -8.64, allSources: [-8.64, -15.05], target: -12, limit: 0.5)!
+        try require(base == -11.5, "Louder source receives upper offset")
+        let quiet = MasteringGuidance.albumBase(source: -15.05, allSources: [-8.64, -15.05], target: -12, limit: 0.5)!
+        try require(quiet == -12.5, "Quieter source receives lower offset")
+        try require(MasteringGuidance.assignedTarget(base: -23.5, manualOffset: -3) == -24, "Final target clamps like Mac")
+        try require(MasteringGuidance.albumBase(source: -15, allSources: [-15, .nan], target: -12, limit: 1) == nil, "Incomplete album analysis")
+        let attenuation = MasteringGuidance.advice(source: -8.64, peak: -0.5, assigned: -11.5)!
+        try require(abs(attenuation.suggestedGain + 2.86) < 0.001 && !attenuation.constrained, "Attenuation uses measured source")
+        let amplification = MasteringGuidance.advice(source: -15.05, peak: -6, assigned: -12.5)!
+        try require(abs(amplification.suggestedGain - 2.55) < 0.001 && !amplification.constrained, "Amplification within headroom")
+        let constrained = MasteringGuidance.advice(source: -15.05, peak: -3, assigned: -12.5)!
+        try require(constrained.suggestedGain == 1 && constrained.constrained, "Peak headroom limits recommendation")
+        try require(MasteringGuidance.advice(source: -24, peak: -18, assigned: -12)?.suggestedGain == 6, "Advisory maximum gain")
+        try require(MasteringGuidance.advice(source: -12, peak: 1, assigned: -12)?.suggestedGain == -3, "Over-ceiling source suggests attenuation")
+        try require(MasteringGuidance.advice(source: .nan, peak: -3, assigned: -12) == nil, "No fabricated recommendation")
+        try require(MasteringGuidance.applicableValue(-14.05, step: 0.5, range: MasteringGuidance.targetRange) == -14.5, "Round recommendations toward quieter target")
+        try require(MasteringGuidance.applicableValue(-25, step: 0.5, range: MasteringGuidance.targetRange) == nil, "Do not apply unattainable target")
+        print("Mastering guidance tests passed: album target parity, headroom, gain caps, safe application and missing analysis.")
         print("Studio phase and monitor tests passed.")
         print("Analysis presentation tests passed: measured waveform, scrub bounds, interpretations, completion routing.")
         print("Import and preview tests passed: ordered M4A/FLAC, source preservation, duplicates, atomic failures, limits and empty selections.")

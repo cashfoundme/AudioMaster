@@ -13,7 +13,11 @@ use std::path::{Path, PathBuf};
 use crate::analysis;
 use crate::config::Config;
 use crate::pipeline::{self, MasteringJob};
-use crate::types::{AiProvider, AudioAnalysis, AudioFormat, Backend, MasteringResult, Preset};
+use crate::types::{
+    AiProvider, AudioAnalysis, AudioFormat, Backend, MasteringResult, Preset,
+    ALBUM_MANUAL_OFFSET_MAX, ALBUM_MANUAL_OFFSET_MIN, ALBUM_RELATIVE_OFFSET_MAX,
+    ALBUM_RELATIVE_OFFSET_MIN, TARGET_LUFS_MAX, TARGET_LUFS_MIN,
+};
 
 #[derive(Debug, Clone)]
 pub struct AlbumJob {
@@ -56,7 +60,7 @@ pub async fn run(job: &AlbumJob, config: &Config) -> Result<AlbumResult> {
         "Album mode requires at least two tracks"
     );
     anyhow::ensure!(
-        job.max_relative_offset_lu.is_finite() && (0.0..=3.0).contains(&job.max_relative_offset_lu),
+        job.max_relative_offset_lu.is_finite() && (ALBUM_RELATIVE_OFFSET_MIN..=ALBUM_RELATIVE_OFFSET_MAX).contains(&job.max_relative_offset_lu),
         "Album relative loudness offset must be between 0 and 3 LU"
     );
 
@@ -89,11 +93,11 @@ pub async fn run(job: &AlbumJob, config: &Config) -> Result<AlbumResult> {
     .map(|(index, target)| {
         let adjustment = job.track_offsets_lu.get(index).copied().unwrap_or(0.0);
         anyhow::ensure!(
-            adjustment.is_finite() && (-3.0..=3.0).contains(&adjustment),
+            adjustment.is_finite() && (ALBUM_MANUAL_OFFSET_MIN..=ALBUM_MANUAL_OFFSET_MAX).contains(&adjustment),
             "Album track {} adjustment must be between -3 and 3 LU",
             index + 1
         );
-        Ok((target + adjustment).clamp(-24.0, -5.0))
+        Ok((target + adjustment).clamp(TARGET_LUFS_MIN, TARGET_LUFS_MAX))
     })
     .collect::<Result<Vec<_>>>()?;
 

@@ -65,6 +65,10 @@ cargo build -p mastering-cli --release --locked
 
 Then restart the launcher. The bridge reuses the verified pre/post analysis already produced by the album pipeline instead of launching two additional analysis commands per track. Older CLI builds remain supported via the existing fallback. Transfers are bounded to two concurrent downloads; the rendering pipeline and delivery safety checks are unchanged.
 
+## iOS interface (0.2.4)
+
+Master reuses Workspace's native contextual Liquid Glass help. Tap an information button for plain-language explanations and suggested settings, then optionally apply a supported recommendation. Source-dependent recommendations use the Mac's measured source loudness and true peak and mirror the current album median, bounded relative offset, manual offset and final target clamp. Target/offset ranges are generated from the Rust desktop/CLI core constants and checked by the IPA build. They require no AI provider or API key. They estimate constant gain, not the result of Matchering, EQ, compression or encoding. The −2 dBTP and +6 dB suggestions are advisory; the current bridge has no independent controls for reference loudness matching, normalization direction, maximum gain, limiter reduction, peak ceiling, disabling limiting or creative processing. No changes to the Mac rendering algorithm are required for this release. Master follows system light/dark appearance; Workspace and Mac retain their existing dark presentation.
+
 ## Verification
 
 ```bash

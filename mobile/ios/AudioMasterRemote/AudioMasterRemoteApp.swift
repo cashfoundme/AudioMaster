@@ -15,7 +15,6 @@ struct AudioMasterRemoteApp: App {
     var body: some Scene {
         WindowGroup {
             WorkspaceView()
-                .preferredColorScheme(.dark)
                 .tint(cyan)
         }
     }
@@ -326,8 +325,8 @@ final class Workspace: ObservableObject {
         maxOffset = 1.5; albumMode = true; saveDefaults()
     }
     var diagnostics: String {
-        let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.2.3"
-        let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "5"
+        let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.2.4"
+        let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "6"
         let checkTime = checkedAt.map { ISO8601DateFormatter().string(from: $0) } ?? "Never"
         let transport = URLComponents(string: address)?.scheme == "https" ? "HTTPS" : (address.isEmpty ? "Not set" : "HTTP (private LAN/VPN)")
         let currentJob = status.flatMap { ["uploading", "queued", "running", "complete", "failed", "cancelled"].contains($0.state) ? $0.state : "Unknown" } ?? "Idle"
@@ -798,6 +797,7 @@ private enum WorkspaceSheet: String, Identifiable {
 struct WorkspaceView: View {
     @StateObject private var model = Workspace()
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.colorScheme) private var colorScheme
     @State private var exportSheet: ExportSheet?
     @State private var sharing = false
     @State private var activeSheet: WorkspaceSheet?
@@ -819,6 +819,7 @@ struct WorkspaceView: View {
             NavigationStack { DeviceSetupView(model: model, health: $healthTab) }
             .tabItem { Label("Mac", systemImage: "desktopcomputer") }.tag(2)
         }
+        .preferredColorScheme(tab == 1 ? nil : .dark)
         .onChange(of: model.completedMasterJob) { _, id in
             stage = stage.afterMasterCompletion(id != nil)
             if id != nil { tab = 0 }
@@ -922,7 +923,7 @@ struct WorkspaceView: View {
                 Text("A/B uses the track selected in Workspace.").font(.subheadline).foregroundStyle(.secondary)
                 jobCard
             }.padding(16)
-        }.background(StudioGrid())
+        }.background(StudioGrid(adaptive: true)).tint(masterAccent)
     }
 
     private var studioHeader: some View {
@@ -1116,7 +1117,10 @@ struct WorkspaceView: View {
     }
     private func fullComparisonCard(result: TrackResult, source: Analysis) -> some View {
         VStack(alignment: .leading, spacing: 8) {
-                    Text("Level-matched full master A/B").font(.headline)
+                    HStack {
+                        Text("Level-matched full master A/B").font(.headline)
+                        help("Full-master A/B", "Compares your entire original and delivered master, attenuating the louder file. Both sides share a playhead.", recommendation: "Compare at the same position; check detail, dynamics and distortion.")
+                    }
                     Text("Compare source and delivered master at the same position, with the louder file attenuated.").font(.caption).foregroundStyle(.secondary)
                     TimelineView(.periodic(from: .now, by: 0.2)) { _ in
                         VStack(alignment: .leading, spacing: 8) {
@@ -1137,7 +1141,10 @@ struct WorkspaceView: View {
 
     private var previewCard: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Text("Level-matched A/B preview").font(.headline)
+            HStack {
+                Text("Level-matched A/B preview").font(.headline)
+                help("Level-matched A/B", "Compares the original and processed audio at equal perceived loudness and the same playhead position, so louder is not automatically judged better.", recommendation: "Listen for tonal balance, transient clarity and distortion.")
+            }
             Text("Switch at the same playhead position without loudness bias. Uses your selected mastering settings.").font(.caption).foregroundStyle(.secondary)
             Button("Render 30s preview", systemImage: "waveform") { model.start(analyze: false, renderPreview: true) }
                 .buttonStyle(.bordered)
@@ -1146,8 +1153,8 @@ struct WorkspaceView: View {
                 TimelineView(.periodic(from: .now, by: 0.2)) { _ in
                     VStack(alignment: .leading) {
                         HStack {
-                            Button("A · Original") { model.auditionPreview("Original") }.buttonStyle(.bordered).tint(model.previewSide == "Original" ? cyan : .gray)
-                            Button("B · Mastered") { model.auditionPreview("Mastered") }.buttonStyle(.bordered).tint(model.previewSide == "Mastered" ? cyan : .gray)
+                            Button("A · Original") { model.auditionPreview("Original") }.buttonStyle(.bordered).tint(model.previewSide == "Original" ? masterAccent : .gray)
+                            Button("B · Mastered") { model.auditionPreview("Mastered") }.buttonStyle(.bordered).tint(model.previewSide == "Mastered" ? masterAccent : .gray)
                             if model.previewPlaying { Button("Pause", systemImage: "pause") { model.pausePreview() }.labelStyle(.iconOnly) }
                         }
                         Slider(value: Binding(get: { min(model.previewPosition, preview.duration) }, set: { model.seekPreview($0) }), in: 0...preview.duration)
@@ -1219,7 +1226,7 @@ struct WorkspaceView: View {
     }
 
     private func presetButton(name: String, target: Double) -> some View {
-        let fill = model.target == target ? cyan.opacity(0.17) : canvasColor
+        let fill = model.target == target ? cyan.opacity(0.17) : masterCanvas
         return Button {
             model.target = target
         } label: {
@@ -1234,71 +1241,239 @@ struct WorkspaceView: View {
         .buttonStyle(.plain)
     }
 
+    private var masterPanel: Color { colorScheme == .dark ? panel : Color(uiColor: .secondarySystemGroupedBackground) }
+    private var masterAccent: Color { colorScheme == .dark ? cyan : Color(red: 0.0, green: 0.38, blue: 0.50) }
+    private var masterCanvas: Color { colorScheme == .dark ? canvasColor : Color(uiColor: .systemBackground) }
+
+    private func help(_ title: String, _ explanation: String, recommendation: String,
+                      apply: (() -> Void)? = nil) -> some View {
+        SettingHelpButton(title: title, explanation: explanation, recommendation: recommendation,
+                          apply: apply, canApply: !model.settingsLocked)
+    }
+
     private var masteringControls: some View {
         VStack(alignment: .leading, spacing: 18) {
             Text("Mastering").font(.title.bold())
             VStack(alignment: .leading, spacing: 18) {
-                VStack(alignment: .leading, spacing: 12) {
-                    Text("Preset & loudness").font(.headline)
-                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 105))]) {
-                        ForEach(presets.indices, id: \.self) { index in
-                            presetButton(name: presets[index].0, target: presets[index].1)
-                        }
-                    }
-                    HStack { Text("Target LUFS"); Spacer(); Text(metric(model.target, "")).font(.title3.monospacedDigit()).foregroundStyle(cyan) }
-                    Slider(value: $model.target, in: -24 ... -5, step: 0.5)
-                }.padding(16).background(panel, in: RoundedRectangle(cornerRadius: 22))
-                if model.tracks.count > 1 {
-                    VStack(alignment: .leading, spacing: 12) {
-                        Toggle("Album continuity", isOn: $model.albumMode)
-                        Text("Preserve intentional relative loudness differences.").font(.caption).foregroundStyle(.secondary)
-                        if model.albumMode {
-                            HStack { Text("Max relative offset"); Spacer(); Text(String(format: "%.2f LU", model.maxOffset)).monospacedDigit() }
-                            Slider(value: $model.maxOffset, in: 0...3, step: 0.25)
-                            ForEach($model.tracks) { $track in
-                                VStack(alignment: .leading) {
-                                    HStack { Text(track.name).lineLimit(1); Spacer(); Text(String(format: "%+.2f LU", track.offset)).monospacedDigit() }.font(.caption)
-                                    Slider(value: $track.offset, in: -3...3, step: 0.25)
-                                }
-                            }
-                        }
-                    }.padding(16).background(panel, in: RoundedRectangle(cornerRadius: 22))
-                }
-                VStack(alignment: .leading, spacing: 12) {
-                    Text("Backend").font(.headline)
-                    Picker("Backend", selection: $model.backend) {
-                        Text("Auto").tag("auto"); Text("Native").tag("native"); Text("Matchering").tag("matchering"); Text("AI advisor").tag("ai"); Text("Local ML").tag("local-ml")
-                    }.pickerStyle(.menu)
-                    if model.backend == "ai" {
-                        Picker("AI provider", selection: $model.provider) {
-                            Text("Ollama").tag("ollama"); Text("LM Studio").tag("lmstudio"); Text("KeyhanStudio").tag("keyhanstudio"); Text("OpenAI").tag("openai"); Text("Anthropic").tag("anthropic")
-                        }
-                        Text("Models and API keys are configured on the Mac.").font(.caption).foregroundStyle(.secondary)
-                    }
-                    Button { activeSheet = .reference } label: {
-                        Label(model.reference?.name ?? "Choose reference track", systemImage: "music.note.list").lineLimit(1)
-                    }.buttonStyle(.bordered).disabled(model.locked)
-                    if model.reference != nil {
-                        Button("Remove reference", role: .destructive) { model.reference = nil }.font(.caption).disabled(model.locked)
-                    }
-                    if model.backend == "matchering" && model.reference == nil {
-                        Text("A reference is required for Matchering.").foregroundStyle(.orange).font(.caption)
-                    }
-                }.padding(16).background(panel, in: RoundedRectangle(cornerRadius: 22))
-                VStack(alignment: .leading, spacing: 12) {
-                    Text("Delivery").font(.headline)
-                    Picker("Format", selection: $model.format) {
-                        Text("WAV").tag("wav"); Text("AIFF").tag("aiff"); Text("FLAC").tag("flac"); Text("MP3").tag("mp3"); Text("AAC / M4A").tag("aac")
-                    }
-                    Picker("Bit depth", selection: $model.depth) { Text("16-bit").tag(16); Text("24-bit").tag(24); Text("32-bit").tag(32) }
-                    Text("Limiter and encoded-file verification remain enabled.").font(.caption).foregroundStyle(.secondary)
-                }.padding(16).background(panel, in: RoundedRectangle(cornerRadius: 22))
-            }.disabled(model.settingsLocked)
+                loudnessControls
+                albumControls
+                backendControls
+                deliveryControls
+                advancedGuidance
+                trackGuidance
+            }
             if model.status?.terminal == true { Text("Save and clear the Mac job before starting another. Settings remain editable.").font(.subheadline).foregroundStyle(.secondary) }
             Button { model.start(analyze: false) } label: {
                 Label("Start Mastering", systemImage: "waveform.path").font(.headline).frame(maxWidth: .infinity).padding(12)
             }.buttonStyle(.borderless).glassEffect(.regular.tint(cyan.opacity(0.25)).interactive(), in: Capsule())
                 .disabled(model.locked || !model.connected || model.tracks.isEmpty || (model.backend == "matchering" && model.reference == nil))
+        }
+    }
+
+    private var loudnessControls: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Text("Preset & loudness").font(.headline)
+                help("Mastering profile", "Presets set a starting loudness target, not a different processing engine. Higher loudness can require more peak control; lower loudness gives transient detail more room.", recommendation: "Balanced: −12 LUFS; conservative: −14 LUFS; aggressive: −10 LUFS.", apply: { model.target = MasteringGuidance.balancedTarget })
+            }
+            LazyVGrid(columns: [GridItem(.adaptive(minimum: 105))]) {
+                ForEach(presets.indices, id: \.self) { index in
+                    presetButton(name: presets[index].0, target: presets[index].1)
+                }
+            }
+            .disabled(model.settingsLocked)
+            HStack {
+                Text("Target LUFS")
+                help("Target LUFS", "How loud the finished recording should sound overall. Moving toward zero makes it louder and may require compression; moving farther below zero favors headroom. A target is not a quality score.", recommendation: "−12 LUFS balanced; −14 conservative; −10 aggressive.", apply: { model.target = MasteringGuidance.balancedTarget })
+                Spacer()
+                Text(metric(model.target, " LUFS")).font(.title3.monospacedDigit()).foregroundStyle(masterAccent)
+            }
+            Slider(value: $model.target, in: MasteringGuidance.targetRange, step: 0.5)
+                .accessibilityLabel("Target loudness in LUFS").disabled(model.settingsLocked)
+        }.padding(16).background(masterPanel, in: RoundedRectangle(cornerRadius: 22))
+    }
+
+    @ViewBuilder private var albumControls: some View {
+        if model.tracks.count > 1 {
+            VStack(alignment: .leading, spacing: 12) {
+                HStack {
+                    Toggle("Album continuity", isOn: $model.albumMode).disabled(model.settingsLocked)
+                    help("Album continuity", "Treats the recordings as one project, retaining some of their original loudness differences. Turn it off for independent tracks at the same target.", recommendation: "On for an album; off for unrelated singles.", apply: { model.albumMode = true })
+                }
+                Text("Preserve intentional relative loudness differences.").font(.caption).foregroundStyle(.secondary)
+                if model.albumMode {
+                    HStack {
+                        Text("Max relative offset")
+                        help("Maximum relative offset", "How far a track's automatic target can move above or below the album target based on its source loudness. Smaller values keep the album tighter; larger values preserve more contrast. Manual offsets are added afterward.", recommendation: "0.5 LU tight; 1.0 LU balanced; 1.5 LU wider.", apply: { model.maxOffset = MasteringGuidance.balancedOffset })
+                        Spacer()
+                        Text(String(format: "%.2f LU", model.maxOffset)).monospacedDigit()
+                    }
+                    Slider(value: $model.maxOffset, in: MasteringGuidance.relativeRange, step: 0.25)
+                        .accessibilityLabel("Maximum relative offset").disabled(model.settingsLocked)
+                    Text("Automatic range: " + metric(max(MasteringGuidance.targetRange.lowerBound, model.target - model.maxOffset), "") + " to " + metric(min(MasteringGuidance.targetRange.upperBound, model.target + model.maxOffset), " LUFS") + " before manual offsets.")
+                        .font(.subheadline).foregroundStyle(.secondary)
+                    ForEach($model.tracks) { $track in
+                        VStack(alignment: .leading) {
+                            HStack {
+                                Text(track.name).lineLimit(2)
+                                help("Individual track offset", "Adds a personal adjustment after automatic album matching. Positive makes this track louder; negative makes it quieter. It does not change the other tracks.", recommendation: "0 LU by default; ±0.5 LU for subtle changes.", apply: { track.offset = 0 })
+                                Spacer()
+                                Text(String(format: "%+.2f LU", track.offset)).monospacedDigit()
+                            }.font(.subheadline)
+                            Slider(value: $track.offset, in: MasteringGuidance.manualRange, step: 0.25)
+                                .accessibilityLabel("Offset for " + track.name).disabled(model.settingsLocked)
+                        }
+                    }
+                }
+            }.padding(16).background(masterPanel, in: RoundedRectangle(cornerRadius: 22))
+        }
+    }
+
+    private var backendControls: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Text("Backend").font(.headline)
+                help("Backend", "Native uses the Mac's deterministic mastering engine. Matchering compares your recording to a reference for tonal and dynamic matching. AI advisory proposes settings for native DSP; Local ML runs the compatibility model. Auto tries Matchering when a reference is provided and can fall back to Native.", recommendation: "Matchering with a suitable reference; Native for independent mastering.", apply: { model.backend = model.reference != nil ? "matchering" : "native" })
+            }
+            Picker("Backend", selection: $model.backend) {
+                Text("Auto").tag("auto"); Text("Native").tag("native"); Text("Matchering").tag("matchering"); Text("AI advisor").tag("ai"); Text("Local ML").tag("local-ml")
+            }.pickerStyle(.menu).disabled(model.settingsLocked)
+            if model.backend == "ai" {
+                HStack {
+                    Text("AI provider")
+                    help("AI provider", "Selects the service that proposes mastering parameters, not the audio renderer. Local models need to be running on the Mac; remote providers may require credentials. Help and track guidance do not use AI.", recommendation: "Use a configured local provider if you want AI advice.")
+                }
+                Picker("AI provider", selection: $model.provider) {
+                    Text("Ollama").tag("ollama"); Text("LM Studio").tag("lmstudio"); Text("KeyhanStudio").tag("keyhanstudio"); Text("OpenAI").tag("openai"); Text("Anthropic").tag("anthropic")
+                }.disabled(model.settingsLocked)
+                Text("Models and API keys are configured on the Mac.").font(.caption).foregroundStyle(.secondary)
+            }
+            HStack {
+                Button { activeSheet = .reference } label: {
+                    Label(model.reference?.name ?? "Choose reference track", systemImage: "music.note.list").lineLimit(2)
+                }.buttonStyle(.bordered).disabled(model.locked)
+                help("Reference matching", "Choose a recording with a tone and dynamic character you want to approximate. Matchering uses its sound as a reference, then conforms the result to your selected target. Tonal matching is not the same as copying reference loudness.", recommendation: "Use a clean, similar recording. The selected target stays in control.")
+            }
+            if model.reference != nil {
+                Button("Remove reference", role: .destructive) { model.reference = nil }.font(.caption).disabled(model.locked)
+            }
+            if model.backend == "matchering" && model.reference == nil {
+                Text("A reference is required for Matchering.").foregroundStyle(.orange).font(.caption)
+            }
+        }.padding(16).background(masterPanel, in: RoundedRectangle(cornerRadius: 22))
+    }
+
+    private var deliveryControls: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Delivery").font(.headline)
+            HStack {
+                Text("Output format")
+                help("Output format", "WAV and AIFF store uncompressed audio; FLAC compresses without losing information. MP3 and AAC save space but discard some information and can create new peaks.", recommendation: "WAV for archival fidelity; AAC or MP3 for smaller listening copies.", apply: { model.format = "wav" })
+            }
+            Picker("Format", selection: $model.format) {
+                Text("WAV").tag("wav"); Text("AIFF").tag("aiff"); Text("FLAC").tag("flac"); Text("MP3").tag("mp3"); Text("AAC / M4A").tag("aac")
+            }.disabled(model.settingsLocked)
+            HStack {
+                Text("Bit depth")
+                help("Bit depth", "Determines amplitude resolution for PCM output. 16-bit is suitable for CD, 24-bit provides more resolution for a master, and 32-bit increases file size without restoring lost source detail. Lossy codecs do not retain PCM bit depth in the same way.", recommendation: "24-bit WAV or AIFF for mastering.", apply: { model.depth = 24 })
+            }
+            Picker("Bit depth", selection: $model.depth) { Text("16-bit").tag(16); Text("24-bit").tag(24); Text("32-bit").tag(32) }.disabled(model.settingsLocked)
+            Text("Limiter and encoded-file verification remain enabled.").font(.caption).foregroundStyle(.secondary)
+        }.padding(16).background(masterPanel, in: RoundedRectangle(cornerRadius: 22))
+    }
+
+    // These parameters are intentionally explanations, not pretend controls.
+    // The current Mac bridge has no API for changing them.
+    private var advancedGuidance: some View {
+        DisclosureGroup("Fidelity & advanced guidance") {
+            VStack(alignment: .leading, spacing: 10) {
+                Text("Advisory values only. These are not adjustable in the current Mac backend; selecting a target does not guarantee the suggested gain or limiter limits.").font(.subheadline).foregroundStyle(.secondary)
+                advancedRow("Reference loudness matching", value: "Selected target",
+                            explanation: "Copies the reference's measured loudness rather than your chosen target. Tonal reference matching still works with this off.", suggested: "Off; use your own target. Automatic reference loudness matching is not exposed.")
+                advancedRow("Normalization direction", value: "Bidirectional guidance",
+                            explanation: "Quiet recordings may need amplification; loud recordings may need attenuation. Amplification can use up peak headroom; reducing level usually needs less limiting.", suggested: "Bidirectional. Direction is not independently configurable.")
+                advancedRow("Maximum gain", value: "+6 dB suggested",
+                            explanation: "Caps how much final normalization can boost audio. A higher cap can expose noise or require limiting; a lower cap may leave the recording quieter.", suggested: "+6 dB initial safeguard. The current engine does not enforce this advisory cap.")
+                advancedRow("Limiter reduction", value: "2 dB suggested",
+                            explanation: "The amount by which the final limiter turns peaks down. Greater reduction may flatten drums and transients; less reduction can leave a quieter master.", suggested: "2 dB conservative starting point. Not an enforced reduction limit.")
+                advancedRow("True-peak ceiling", value: "−2 dBTP advised",
+                            explanation: "Provides headroom for reconstructed peaks. A more negative ceiling leaves more space for encoding; a higher ceiling can increase overshoot risk. The current engine chooses its ceiling based on backend and format.", suggested: "−1 to −2 dBTP; use −2 for additional headroom. The estimate below uses −2 dBTP for guidance, not as a new engine setting.")
+                advancedRow("Disable limiter", value: "Off",
+                            explanation: "A limiter restrains peaks. Disabling it can cause clipping and Matchering cannot guarantee limiter-free processing.", suggested: "Keep unchecked. The mobile workflow retains limiting and delivery verification.")
+                advancedRow("Creative mastering", value: "Backend dependent",
+                            explanation: "Processing beyond loudness and peak correction, such as EQ, dynamics or stereo changes. More processing can change the original character.", suggested: "Source-dependent; use A/B to decide. There is no independent creative toggle.")
+            }.padding(.top, 8)
+        }.font(.headline).padding(16).background(masterPanel, in: RoundedRectangle(cornerRadius: 22))
+    }
+
+    private func advancedRow(_ title: String, value: String, explanation: String, suggested: String) -> some View {
+        HStack {
+            Text(title).font(.subheadline)
+            help(title, explanation, recommendation: suggested)
+            Spacer(minLength: 0)
+            Text(value).font(.subheadline).foregroundStyle(.secondary)
+                .multilineTextAlignment(.trailing)
+        }
+    }
+
+    private var trackGuidance: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Text("Track recommendations").font(.headline)
+                help("Track recommendations", "Uses your measured source loudness and true peak, the current album target and manual offsets. The proposed gain is a constant-level estimate, not a prediction of the processed master.", recommendation: "Apply a quieter target only when you want to trade loudness for headroom. The Mac still verifies the delivered audio.")
+            }
+            Text("Fidelity-first estimates · −2 dBTP headroom and +6 dB boost guidance. These are advisory, not enforced engine constraints.").font(.subheadline).foregroundStyle(.secondary)
+            if model.tracks.isEmpty {
+                Text("Import tracks in Workspace to get recommendations.").font(.subheadline).foregroundStyle(.secondary)
+            } else {
+                let sources = model.tracks.indices.compactMap { index in
+                    model.results.first(where: { $0.index == index })?.source?.lufs_integrated
+                }
+                if sources.count != model.tracks.count || sources.contains(where: { !$0.isFinite }) {
+                    Text("Analyze all tracks in Workspace for measured recommendations. Album targets require every track's loudness.").font(.subheadline).foregroundStyle(.secondary)
+                }
+                ForEach(Array(model.tracks.enumerated()), id: \.element.id) { index, track in
+                    trackRecommendation(index: index, track: track, sources: sources)
+                    if index < model.tracks.count - 1 { Divider() }
+                }
+            }
+        }.padding(16).background(masterPanel, in: RoundedRectangle(cornerRadius: 22))
+    }
+
+    @ViewBuilder private func trackRecommendation(index: Int, track: ImportedTrack, sources: [Double]) -> some View {
+        let source = model.results.first(where: { $0.index == index })?.source
+        let album = model.albumMode && model.tracks.count > 1
+        let base: Double? = album ? (sources.count == model.tracks.count ? MasteringGuidance.albumBase(source: source?.lufs_integrated ?? .nan, allSources: sources, target: model.target, limit: model.maxOffset) : nil) : model.target
+        VStack(alignment: .leading, spacing: 7) {
+            Text(track.name).font(.subheadline.weight(.semibold)).fixedSize(horizontal: false, vertical: true)
+            if let base, let advice = MasteringGuidance.advice(source: source?.lufs_integrated, peak: source?.true_peak_db,
+                assigned: MasteringGuidance.assignedTarget(base: base, manualOffset: album ? track.offset : 0)) {
+                Text(advice.direction).font(.headline).foregroundStyle(masterAccent)
+                Text("Source: " + metric(advice.source, " LUFS") + " · Assigned: " + metric(advice.assigned, " LUFS"))
+                    .font(.subheadline).monospacedDigit()
+                Text(String(format: "Requested adjustment: %+.2f dB", advice.requestedGain)).font(.subheadline)
+                Text(String(format: "Suggested adjustment: %+.2f dB", advice.suggestedGain)).font(.subheadline.weight(.semibold))
+                Text(String(format: "Headroom to −2 dBTP: %+.2f dB", advice.headroom)).font(.subheadline).foregroundStyle(.secondary)
+                Text(advice.constrained ? "The source does not have enough headroom, or the boost exceeds the advisory gain cap. Consider a quieter target rather than relying on additional peak compression." : "A simple level change would fit the advisory headroom and boost limits. Processing can change peaks; listen and verify the result.")
+                    .font(.subheadline).foregroundStyle(.secondary)
+                if advice.constrained {
+                    if album, let offset = MasteringGuidance.applicableValue(advice.suggestedTarget - base, step: 0.25, range: MasteringGuidance.manualRange),
+                       MasteringGuidance.targetRange.contains(advice.suggestedTarget),
+                       MasteringGuidance.assignedTarget(base: base, manualOffset: offset) <= advice.suggestedTarget + 1e-8 {
+                        Button(String(format: "Apply Recommendation · %+.2f LU offset", offset)) {
+                            guard model.tracks.indices.contains(index), model.tracks[index].id == track.id else { return }
+                            model.tracks[index].offset = offset
+                        }.buttonStyle(.bordered).disabled(model.settingsLocked)
+                    } else if !album, model.tracks.count == 1, let target = MasteringGuidance.applicableValue(advice.suggestedTarget, step: 0.5, range: MasteringGuidance.targetRange) {
+                        Button("Apply Recommendation · " + metric(target, " LUFS")) { model.target = target }
+                            .buttonStyle(.bordered).disabled(model.settingsLocked)
+                    } else {
+                        Text("Adjust the album or shared batch target manually; this recommendation cannot be applied to just this track with the current settings.").font(.subheadline).foregroundStyle(.secondary)
+                    }
+                }
+            } else {
+                Text("Source loudness and true peak (and all album analyses in album mode) are required.").font(.subheadline).foregroundStyle(.secondary)
+            }
         }
     }
 
@@ -1330,7 +1505,7 @@ struct WorkspaceView: View {
             } else {
                 Text("Mac processes audio; the phone controls and verifies delivery.").font(.caption).foregroundStyle(.secondary)
             }
-        }.padding(16).frame(maxWidth: .infinity, alignment: .leading).background(panel, in: RoundedRectangle(cornerRadius: 22))
+        }.padding(16).frame(maxWidth: .infinity, alignment: .leading).background(tab == 1 ? masterPanel : panel, in: RoundedRectangle(cornerRadius: 22))
     }
 
     private var successPage: some View {
@@ -1623,6 +1798,62 @@ private struct TrackInformation: View {
     }
 }
 
+/// The original Workspace information presentation, reused by Master.
+private struct ContextualHelpPanel<Content: View>: View {
+    let title: String
+    @Binding var isPresented: Bool
+    @ViewBuilder let content: () -> Content
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Text(title).font(.headline).fixedSize(horizontal: false, vertical: true)
+                Spacer()
+                Button { isPresented = false } label: {
+                    Image(systemName: "xmark.circle.fill").frame(minWidth: 44, minHeight: 44)
+                }.accessibilityLabel("Close explanation")
+            }
+            ScrollView {
+                VStack(alignment: .leading, spacing: 12, content: content)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }.defaultScrollAnchor(.top).frame(maxHeight: 320)
+        }.padding(18).frame(idealWidth: 290, maxWidth: 320)
+            .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 24))
+            .presentationCompactAdaptation(.popover)
+    }
+}
+
+private struct SettingHelpButton: View {
+    let title: String
+    let explanation: String
+    let recommendation: String
+    var apply: (() -> Void)?
+    var canApply = true
+    @State private var explain = false
+
+    var body: some View {
+        Button { explain = true } label: {
+            Image(systemName: "info.circle").font(.subheadline)
+                .foregroundStyle(.primary)
+                .frame(minWidth: 44, minHeight: 44)
+                .glassEffect(.regular.interactive(), in: Circle())
+        }.buttonStyle(.plain)
+            .accessibilityLabel("Help for " + title)
+            .accessibilityHint("Show description and recommendation")
+            .popover(isPresented: $explain) {
+                ContextualHelpPanel(title: title, isPresented: $explain) {
+                    Text(explanation).font(.subheadline).foregroundStyle(.secondary)
+                    Text("Suggested starting point").font(.subheadline.weight(.semibold))
+                    Text(recommendation).font(.subheadline)
+                    if let apply {
+                        Button("Apply Recommendation") { apply(); explain = false }
+                            .buttonStyle(.borderedProminent).disabled(!canApply)
+                    }
+                }
+            }
+    }
+}
+
 private struct MetricTile: View {
     let label: String
     let before: Double?
@@ -1646,12 +1877,7 @@ private struct MetricTile: View {
         }.buttonStyle(.plain)
         .accessibilityHint("Show explanation and interpretation")
         .popover(isPresented: $explain) {
-            VStack(alignment: .leading, spacing: 12) {
-                HStack {
-                    Text(label).font(.headline)
-                    Spacer()
-                    Button { explain = false } label: { Image(systemName: "xmark.circle.fill") }.accessibilityLabel("Close explanation")
-                }
+            ContextualHelpPanel(title: label, isPresented: $explain) {
                 Text(AnalysisPresentation.explanation(label)).font(.subheadline).foregroundStyle(.secondary)
                 if let before, before.isFinite {
                     Text("Original · " + formatted(before)).font(.subheadline.weight(.semibold)).foregroundStyle(cyan)
@@ -1662,9 +1888,7 @@ private struct MetricTile: View {
                     Text("Mastered · " + formatted(after)).font(.subheadline.weight(.semibold)).foregroundStyle(.green)
                     Text(AnalysisPresentation.meaning(label, after, target: target)).font(.subheadline)
                 }
-            }.padding(18).frame(idealWidth: 290, maxWidth: 320)
-                .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 24))
-                .presentationCompactAdaptation(.popover)
+            }
         }
     }
     private func formatted(_ value: Double?) -> String {
@@ -1674,6 +1898,8 @@ private struct MetricTile: View {
 }
 
 private struct StudioGrid: View {
+    var adaptive = false
+    @Environment(\.colorScheme) private var colorScheme
     var body: some View {
         Canvas { context, size in
             var grid = Path()
@@ -1684,7 +1910,7 @@ private struct StudioGrid: View {
                 grid.move(to: CGPoint(x: 0, y: y)); grid.addLine(to: CGPoint(x: Double(size.width), y: y))
             }
             context.stroke(grid, with: .color(cyan.opacity(0.045)), lineWidth: 1)
-        }.background(canvasColor).ignoresSafeArea()
+        }.background(adaptive && colorScheme == .light ? Color(uiColor: .systemGroupedBackground) : canvasColor).ignoresSafeArea()
     }
 }
 
@@ -1968,8 +2194,8 @@ private struct SettingsScreen: View {
                         Spacer()
                     }.padding().navigationTitle("About")
                 }
-                LabeledContent("Version", value: Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.2.3")
-                LabeledContent("Build", value: Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "5")
+                LabeledContent("Version", value: Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.2.4")
+                LabeledContent("Build", value: Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "6")
                 Button(action: replay) { Label("Replay Introduction", systemImage: "sparkles") }
             }
             Section("Updates & feedback") {
