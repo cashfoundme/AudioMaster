@@ -13,6 +13,10 @@ import ssl
 import subprocess
 import tempfile
 import threading
+import time
+import socket
+import sys
+import stat
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -123,11 +127,68 @@ class Job:
                     pass
 
 
+class PairingWindow:
+    """Short-lived, single-use code. Never advertise code or bearer in DNS-SD."""
+    def __init__(self):
+        self.code = f"{secrets.randbelow(1000000):06d}"
+        self.deadline = time.monotonic() + 300
+        self.attempts = 5
+        self.lock = threading.Lock()
+
+    def redeem(self, code, token):
+        with self.lock:
+            if self.attempts <= 0 or time.monotonic() >= self.deadline:
+                raise APIError(403, "Pairing closed; restart the Mac server to open it again")
+            self.attempts -= 1
+            if not isinstance(code, str) or not hmac.compare_digest(code.encode(), self.code.encode()):
+                raise APIError(401, "Incorrect pairing code")
+            self.attempts = 0
+            return token
+
+
+def persistent_token(path):
+    """Owner-only credential, reused across restarts; no following symlinks."""
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    flags = os.O_NOFOLLOW
+    try:
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | flags, 0o600)
+    except FileExistsError:
+        fd = os.open(path, os.O_RDONLY | flags)
+        with os.fdopen(fd, "r") as f:
+            info = os.fstat(f.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+                raise RuntimeError("Pairing credential must be a private owner-only file")
+            token = f.read(256).strip()
+        if len(token) < 24 or not re.fullmatch(r"[A-Za-z0-9_-]+", token):
+            raise RuntimeError("Invalid saved pairing credential")
+        return token
+    with os.fdopen(fd, "w") as f:
+        token = secrets.token_urlsafe(32)
+        f.write(token + "\n")
+    return token
+
+
+def backend_status(cli, env):
+    try:
+        result = subprocess.run([cli, "backends"], cwd=PROJECT, env=env,
+                                capture_output=True, text=True, timeout=20, check=True)
+    except (subprocess.SubprocessError, OSError):
+        return {}
+    plain = re.sub(r"\x1b\[[0-9;]*m", "", result.stdout)
+    statuses = {}
+    for line in plain.splitlines():
+        match = re.match(r"^\s*(native|matchering|ai|local[-_ ]ml)\s+\[(READY|NOT AVAILABLE)\]\s*$", line, re.I)
+        if match:
+            statuses[match[1].lower().replace("_", "-").replace(" ", "-")] = match[2].upper() == "READY"
+    return statuses
+
+
 class Bridge:
     def __init__(self, cli, root, token):
         self.cli = str(cli)
         self.root = root
         self.token = token
+        self.pairing = None
         self.jobs = {}
         self.lock = threading.RLock()
         self.worker = threading.Lock()
@@ -293,11 +354,29 @@ class Handler(BaseHTTPRequestHandler):
 
     def dispatch(self):
         bridge = self.server.bridge
+        parts = urlsplit(self.path).path.strip("/").split("/")
+        if self.command == "POST" and parts == ["v1", "pair"]:
+            if bridge.pairing is None:
+                raise APIError(403, "Pairing is not enabled on this server")
+            try:
+                body = json.loads(self.rfile.read(self.length(256)))
+            except (ValueError, UnicodeError):
+                raise APIError(400, "Invalid pairing request")
+            if not isinstance(body, dict):
+                raise APIError(400, "Invalid pairing request")
+            return self.send_json({"token": bridge.pairing.redeem(body.get("code"), bridge.token)})
         if not hmac.compare_digest(self.headers.get("Authorization", "").encode(), ("Bearer " + bridge.token).encode()):
             raise APIError(401, "Invalid pairing token")
-        parts = urlsplit(self.path).path.strip("/").split("/")
         if self.command == "GET" and parts == ["v1", "health"]:
             return self.send_json(dict(api=API, service="AudioMaster", max_tracks=MAX_TRACKS, max_file_bytes=MAX_FILE))
+        if self.command == "GET" and parts == ["v1", "backends"]:
+            # Serialize probes, avoid competing with a running mastering job.
+            if not bridge.worker.acquire(blocking=False):
+                raise APIError(409, "Backend check is busy; try again after mastering")
+            try:
+                return self.send_json({"backends": backend_status(bridge.cli, bridge.env)})
+            finally:
+                bridge.worker.release()
         if self.command == "POST" and parts == ["v1", "jobs"]:
             try:
                 spec = validate(json.loads(self.rfile.read(self.length(MAX_JSON))))
@@ -398,6 +477,9 @@ def main():
     parser.add_argument("--cert", type=Path)
     parser.add_argument("--key", type=Path)
     parser.add_argument("--allow-insecure-lan", action="store_true", help="Explicitly permit HTTP on a trusted private LAN/VPN")
+    parser.add_argument("--no-discovery", action="store_true", help="Do not announce a Mac service with Bonjour")
+    parser.add_argument("--no-pair-code", action="store_true", help="Disable the temporary six-digit pairing window")
+    parser.add_argument("--token-file", type=Path, default=Path.home() / ".audiomaster-remote" / "token")
     args = parser.parse_args()
     if args.bind not in ("127.0.0.1", "localhost") and not args.cert and not args.allow_insecure_lan:
         parser.error("Non-loopback HTTP requires --allow-insecure-lan or TLS")
@@ -406,11 +488,13 @@ def main():
     cli = args.cli.expanduser().resolve()
     if not cli.is_file() or not os.access(cli, os.X_OK):
         parser.error("Build the mastering CLI first or specify --cli")
-    token = os.environ.get("AUDIOMASTER_REMOTE_TOKEN") or secrets.token_urlsafe(32)
+    token = os.environ.get("AUDIOMASTER_REMOTE_TOKEN") or persistent_token(args.token_file.expanduser())
     if len(token) < 24:
         parser.error("Pairing token must contain at least 24 characters")
     with tempfile.TemporaryDirectory(prefix="audiomaster-remote-") as root:
         bridge = Bridge(cli, Path(root), token)
+        if not args.no_pair_code:
+            bridge.pairing = PairingWindow()
         with Server((args.bind, args.port), Handler) as http:
             http.bridge = bridge
             if args.cert:
@@ -418,15 +502,29 @@ def main():
                 ctx.minimum_version = ssl.TLSVersion.TLSv1_2
                 ctx.load_cert_chain(args.cert, args.key)
                 http.socket = ctx.wrap_socket(http.socket, server_side=True)
-            print(f"AudioMaster Remote: {'https' if args.cert else 'http'}://{args.bind}:{args.port}\nPairing token: {token}\nDo not expose this port to the public internet.", flush=True)
+            scheme = "https" if args.cert else "http"
+            announcement = None
+            if sys.platform == "darwin" and not args.no_discovery and args.bind not in ("127.0.0.1", "localhost"):
+                announcement = subprocess.Popen(
+                    ["/usr/bin/dns-sd", "-R", f"AudioMaster on {socket.gethostname().split('.')[0]}",
+                     "_audiomaster._tcp", "local", str(http.server_port), f"scheme={scheme}"],
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            print(f"AudioMaster Remote: {scheme}://{args.bind}:{http.server_port}", flush=True)
+            if bridge.pairing:
+                print(f"Pairing code: {bridge.pairing.code} (one use, 5 minutes)", flush=True)
+            print(f"Manual fallback token: {token}\nDo not expose this port to the public internet.", flush=True)
             try:
                 http.serve_forever()
             except KeyboardInterrupt:
                 pass
             finally:
+                if announcement:
+                    announcement.terminate()
+                    announcement.wait()
                 for job in list(bridge.jobs.values()):
                     job.terminate()
 
 
 if __name__ == "__main__":
     main()
+

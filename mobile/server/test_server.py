@@ -10,7 +10,7 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-from server import Bridge, Handler, Server, validate, APIError
+from server import Bridge, Handler, Server, validate, APIError, PairingWindow, persistent_token, backend_status
 
 TOKEN = "test-pairing-token-123456789"
 STUB = """
@@ -18,7 +18,9 @@ import json, pathlib, sys
 a = sys.argv[1:]
 def analysis():
     return {"metadata": {"path": "/private/location", "sample_rate": 44100, "channels": 2, "duration_secs": 2, "format": "WAV"}, "lufs_integrated": -14.0, "true_peak_db": -1.0, "frequency_bands": {}, "clipped_samples": 0}
-if a[0] == "analyze":
+if a[0] == "backends":
+    print("  native [READY]\\n  matchering [NOT AVAILABLE]")
+elif a[0] == "analyze":
     print(json.dumps(analysis()))
 elif a[0] == "master":
     out = pathlib.Path(a[a.index("--output")+1])
@@ -98,6 +100,40 @@ class ContractTests(unittest.TestCase):
         ]:
             self.rejected(400, "/jobs", "POST", body)
 
+    def test_one_time_pairing(self):
+        self.rejected(403, "/pair", "POST", {"code": "123456"}, token="")
+        self.bridge.pairing = PairingWindow()
+        code = self.bridge.pairing.code
+        wrong = "000000" if code != "000000" else "111111"
+        self.rejected(401, "/pair", "POST", {"code": wrong}, token="")
+        self.assertEqual(self.request("/pair", "POST", {"code": code}, token="")["token"], TOKEN)
+        self.rejected(403, "/pair", "POST", {"code": code}, token="")
+        self.assertEqual(self.request("/health")["api"], 1)
+
+    def test_pairing_expiry_and_attempt_limit(self):
+        self.bridge.pairing = PairingWindow()
+        code = self.bridge.pairing.code
+        wrong = "000000" if code != "000000" else "111111"
+        for _ in range(5):
+            self.rejected(401, "/pair", "POST", {"code": wrong}, token="")
+        self.rejected(403, "/pair", "POST", {"code": code}, token="")
+        self.bridge.pairing = PairingWindow()
+        self.bridge.pairing.deadline = time.monotonic() - 1
+        self.rejected(403, "/pair", "POST", {"code": self.bridge.pairing.code}, token="")
+
+    def test_backend_status_is_authenticated(self):
+        self.rejected(401, "/backends", token="bad")
+        self.assertEqual(self.request("/backends")["backends"], {"native": True, "matchering": False})
+
+    def test_persistent_credential(self):
+        path = Path(self.tmp.name) / "credential"
+        token = persistent_token(path)
+        self.assertEqual(persistent_token(path), token)
+        self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+        path.chmod(0o644)
+        with self.assertRaises(RuntimeError):
+            persistent_token(path)
+
     def test_single_job(self):
         job = self.create()
         self.rejected(409, f"/jobs/{job}/start", "POST", b"")
@@ -146,3 +182,4 @@ class ContractTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+

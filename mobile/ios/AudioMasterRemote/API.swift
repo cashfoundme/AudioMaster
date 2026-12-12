@@ -1,5 +1,6 @@
 import Foundation
 import Security
+import Combine
 
 struct RemoteError: LocalizedError {
     let message: String
@@ -7,6 +8,8 @@ struct RemoteError: LocalizedError {
 }
 
 struct Health: Decodable { let api: Int; let service: String }
+struct BackendHealth: Decodable { let backends: [String: Bool] }
+struct PairResponse: Decodable { let token: String }
 struct Metadata: Decodable {
     let sample_rate: Int
     let channels: Int
@@ -94,6 +97,15 @@ enum PairingKey {
               let data = item as? Data, let value = String(data: data, encoding: .utf8) else { return "" }
         return value
     }
+    static func remove() throws {
+        let query: [String: Any] = [kSecClass as String: kSecClassGenericPassword,
+                                    kSecAttrService as String: service,
+                                    kSecAttrAccount as String: "pairing"]
+        let status = SecItemDelete(query as CFDictionary)
+        guard status == errSecSuccess || status == errSecItemNotFound else {
+            throw RemoteError(message: "Could not remove saved pairing")
+        }
+    }
     static func write(_ token: String) throws {
         let query: [String: Any] = [kSecClass as String: kSecClassGenericPassword,
                                     kSecAttrService as String: service,
@@ -173,7 +185,32 @@ struct RemoteAPI {
         try check(response, data: data)
         return try JSONDecoder().decode(T.self, from: data)
     }
-    func health() async throws -> Health { try await json("v1/health") }
+    func health() async throws -> Health {
+        var req = request("v1/health")
+        req.timeoutInterval = 8
+        let s = session()
+        defer { s.finishTasksAndInvalidate() }
+        let (data, response) = try await s.data(for: req)
+        try check(response, data: data)
+        return try JSONDecoder().decode(Health.self, from: data)
+    }
+    func backends() async throws -> BackendHealth { try await json("v1/backends") }
+    static func pair(address: String, code: String) async throws -> String {
+        guard code.count == 6, code.allSatisfy({ $0.isASCII && $0.isNumber }) else {
+            throw RemoteError(message: "Enter the six-digit code shown on your Mac.")
+        }
+        let api = try RemoteAPI(address: address, token: String(repeating: "x", count: 24))
+        var req = URLRequest(url: api.base.appendingPathComponent("v1").appendingPathComponent("pair"))
+        req.httpMethod = "POST"
+        req.timeoutInterval = 10
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.httpBody = try JSONEncoder().encode(["code": code])
+        let s = api.session()
+        defer { s.finishTasksAndInvalidate() }
+        let (data, response) = try await s.data(for: req)
+        try api.check(response, data: data)
+        return try JSONDecoder().decode(PairResponse.self, from: data).token
+    }
     func create(_ spec: JobSpec) async throws -> JobStatus { try await json("v1/jobs", method: "POST", body: JSONEncoder().encode(spec)) }
     func status(_ id: String) async throws -> JobStatus { try await json("v1/jobs/\(id)") }
     func start(_ id: String) async throws -> JobStatus { try await json("v1/jobs/\(id)/start", method: "POST") }
@@ -202,5 +239,67 @@ struct RemoteAPI {
         let dest = folder.appendingPathComponent(name)
         try FileManager.default.moveItem(at: tmp, to: dest)
         return dest
+    }
+}
+
+
+
+struct DiscoveredMac: Identifiable, Equatable {
+    var id: String { address }
+    let name: String
+    let address: String
+}
+
+/// Browse advertised AudioMaster services. Never send stored credentials to a discovered
+/// host automatically: the user explicitly selects it and enters its temporary code.
+final class MacDiscovery: NSObject, ObservableObject, NetServiceBrowserDelegate, NetServiceDelegate {
+    @Published private(set) var hosts: [DiscoveredMac] = []
+    @Published private(set) var searching = false
+    @Published private(set) var note = ""
+    private var browser: NetServiceBrowser?
+    private var resolving: [NetService] = []
+    func start() {
+        stop()
+        hosts = []
+        note = "Looking for AudioMaster on this network…"
+        let b = NetServiceBrowser()
+        b.delegate = self
+        browser = b
+        searching = true
+        b.searchForServices(ofType: "_audiomaster._tcp.", inDomain: "local.")
+    }
+    func stop() {
+        browser?.stop()
+        browser = nil
+        for service in resolving { service.stop() }
+        resolving.removeAll()
+        searching = false
+    }
+    func netServiceBrowser(_ browser: NetServiceBrowser, didFind service: NetService, moreComing: Bool) {
+        guard self.browser === browser else { return }
+        resolving.append(service)
+        service.delegate = self
+        service.resolve(withTimeout: 8)
+    }
+    func netServiceBrowser(_ browser: NetServiceBrowser, didRemove service: NetService, moreComing: Bool) {
+        hosts.removeAll { $0.name == service.name }
+        resolving.removeAll { $0.name == service.name }
+    }
+    func netServiceBrowser(_ browser: NetServiceBrowser, didNotSearch errorDict: [String: NSNumber]) {
+        searching = false
+        note = "Discovery unavailable. Check Local Network permission or use manual connection."
+    }
+    func netServiceDidResolveAddress(_ sender: NetService) {
+        guard resolving.contains(where: { $0 === sender }), let hostname = sender.hostName, sender.port > 0 else { return }
+        let host = hostname.hasSuffix(".") ? String(hostname.dropLast()) : hostname
+        let txt = sender.txtRecordData().map { NetService.dictionary(fromTXTRecord: $0) } ?? [:]
+        let scheme = txt["scheme"].flatMap { String(data: $0, encoding: .utf8) } == "https" ? "https" : "http"
+        let address = "\(scheme)://\(host):\(sender.port)"
+        let candidate = DiscoveredMac(name: sender.name, address: address)
+        if !hosts.contains(candidate) { hosts.append(candidate) }
+        note = "Select your Mac and enter the code printed in Terminal."
+    }
+    func netService(_ sender: NetService, didNotResolve errorDict: [String: NSNumber]) {
+        note = "A Mac could not be resolved. Try discovery again or enter its address."
     }
 }

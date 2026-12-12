@@ -18,9 +18,13 @@ export PATH="$HOME/.venvs/audiomaster/bin:$HOME/.cargo/bin:/opt/homebrew/bin:/us
 python3 mobile/server/server.py --bind 0.0.0.0 --allow-insecure-lan
 ```
 
-The bridge prints a random pairing token on each launch. To bind only the Mac's private interface, replace 0.0.0.0 with its LAN/VPN IP. Use the printed token and the Mac's actual address (e.g. `http://your-mac.local:8765`) in the client Mac tab. iOS will request local network permission. A token can be supplied via the environment variable AUDIOMASTER_REMOTE_TOKEN; do not place it on the command line, in Git or in shared logs.
+On macOS you can instead double-click `mobile/Start-AudioMaster.command` in Finder. It builds the CLI if it is missing, sets PATH, and starts the same bridge.
 
-**Trusted network only.** Plain HTTP does not encrypt audio or the pairing token. Do not expose this service to the public internet or forward the port from a router. For remote use, use a private VPN; for HTTPS start the bridge with `--cert /path/to/certificate.pem --key /path/to/key.pem` and use a hostname covered by a certificate trusted by iOS. The client does not bypass certificate validation or follow redirects. The server uses a single owner token, not a multi-user account system.
+The Mac advertises `_audiomaster._tcp` over Bonjour and prints a six-digit pairing code (single use, five attempts, five-minute expiry). Open Device Setup in the iOS app, allow Local Network access, select the actual Mac and enter its displayed code. The app verifies its credential and stores it in Keychain. The Mac stores a randomly generated owner-only bearer credential at `~/.audiomaster-remote/token`; restarting the bridge preserves this credential and opens a new code window. Use `--no-pair-code` to disable code exchange and `--no-discovery` to disable Bonjour. To revoke a credential, stop the server, remove that private token file, and restart; pair again. An explicit AUDIOMASTER_REMOTE_TOKEN overrides that file. Never share codes, tokens or the file.
+
+Developer Mode and LocalDevVPN pair with iPhone developer services, not the Mac mastering process. Neither is needed for AudioMaster. If discovery is unavailable, enter the Mac's actual address (e.g. `http://your-mac.local:8765`) and the manual fallback token under Device Setup. For a VPN connection, use the private VPN address or trusted HTTPS hostname. To bind only to a particular Mac interface, replace 0.0.0.0 with its private LAN/VPN IP.
+
+**Trusted network only.** Plain HTTP does not encrypt audio or the pairing token. Do not expose this service to the public internet or forward the port from a router. For remote use, use a private VPN; for HTTPS start the bridge with `--cert /path/to/certificate.pem --key /path/to/key.pem` and use a hostname covered by a certificate trusted by iOS. The client does not bypass certificate validation or follow redirects. The server uses a single owner token, not a multi-user account system. A short code over HTTP is not cryptographic channel authentication; a hostile local network could intercept pairing or impersonate a service. Verify the service name, use trusted LAN only, and prefer authenticated HTTPS when possible.
 
 The bridge owns temporary copies of submitted inputs and outputs, never arbitrary Mac paths. It supports up to 20 songs per job, 512 MiB per file and 2 GiB total input per job; only one rendering job runs at a time. Download/save your masters and report before clearing a job or stopping the server. Restarting the server clears temporary jobs. No public cloud storage is required. Selecting an external AI provider uses that provider as configured on the Mac.
 
@@ -42,7 +46,11 @@ Output: `mobile/ios/dist/AudioMasterRemote-unsigned.ipa`. This is an **unsigned*
 4. Start mastering. The app uploads inputs to the Mac, polls job status, and displays before/after metrics, warnings and album verification.
 5. Download finished tracks, play them, and use the system share sheet to save to Files. Download the album report where applicable. Clear the Mac job after saving.
 
-Prototype limitations: no offline mastering on the phone, no stem mixing, no background upload guarantee, no persisted job recovery after application termination, no Bonjour auto-discovery, and no live LM Studio model selector. The Mac must stay on and reachable; provider model settings live on the Mac. The UI shows actual source/verified output analysis, not simulated loudness readings.
+Prototype limitations: no offline mastering on the phone, no stem mixing, no background upload guarantee, no persisted job recovery after application termination, no live LM Studio model selector. The Mac must stay on and reachable; provider model settings live on the Mac. The UI shows actual source/verified output analysis, not simulated loudness readings.
+
+## iOS interface (0.2.0)
+
+The desktop AudioMaster brand, icon, dark grid canvas and workspace controls are adapted for native iOS. Tracks scroll horizontally, the analysis panel shows sampled waveform, measured loudness, frequency bands and detailed metrics, and mastered downloads support attenuated, same-position A/B comparison. Connection Health performs authenticated CLI readiness checks and shares redacted diagnostics only on request. Settings includes saved local mastering defaults, AI provider choice, hardware guidance, onboarding replay, privacy and about information, and UI-only update/feedback actions. The Mac remains the source of provider endpoints, model selection, API keys and Python paths; they are not duplicated on the phone.
 
 ## Verification
 
@@ -52,3 +60,4 @@ cargo test -p mastering-core --locked
 ```
 
 The HTTP contract tests use a deterministic CLI stub; the real CLI smoke script runs the actual native, album and Matchering pipelines. The standard integration tests cover verified codec delivery separately. See `mobile/server/smoke.py`.
+
