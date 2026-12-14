@@ -78,3 +78,14 @@ cargo test -p mastering-core --locked
 
 The HTTP contract tests use a deterministic CLI stub; the real CLI smoke script runs the actual native, album and Matchering pipelines. The standard integration tests cover verified codec delivery separately. See `mobile/server/smoke.py`.
 
+
+### Library (iOS v0.2.5)
+
+Library is a separate native tab. To opt in, double-click `mobile/Configure-Library.command` on your Mac, select the original and mastered folders (they must be separate), then relaunch `Start-AudioMaster.command`. This selects the only audio roots exposed to the paired iPhone. Existing workspaces and mastering settings are unchanged. No website, [untitled] account, cloud API, or repeated filename exports are required.
+
+- The bridge indexes supported audio files recursively around every 45 seconds while idle; it remembers file identity, metadata, missing items, manual matches, release folders, ordered track assignments and artwork thumbnails in private JSON under `~/.audiomaster-remote/`. Only changed/new files need FFprobe. The catalogue is separate from temporary jobs.
+- A unique normalized filename and similar measured duration produce a **matched master**; that is not proof of recording identity or quality. Ambiguous matches are reviewable and manual corrections persist. Source files, including iCloud placeholders, can be unavailable; downloading/materializing those files is left to macOS.
+- Create and nest collections, add catalogue tracks, use Edit to drag/reorder or remove assignments, move collections, select cover photos, search/filter by mastering status, and use the Library mini-player. Playback downloads one selected file to a temporary iPhone folder (up to 512 MiB), through the existing authenticated connection; iOS-supported codecs only. The expanded record player can switch original/master at the same position, without loudness matching. Master retains its level-matched A/B. Playback stops when leaving Library.
+- Use **Open in Workspace** to stage a new mastering input. On completion, **Save masters to Mac Library** explicitly copies delivered audio into the selected mastered folder, without overwriting an existing filename. Delivered LUFS/true-peak/target measurements are recorded privately for newly archived copies. No automatic file moves, renames, or deletion occur. Release organization edits metadata, not disk files.
+- Last synced metadata and thumbnails are cached per pairing on the iPhone for offline browsing. Editing, audio download and new playback require the paired server. Existing HTTP LAN security instructions still apply; do not expose the Mac server to the public internet.
+- Release dates, distributor integrations, external site syncing, fingerprint-based matching, automatic cover extraction and full background streaming are not included in this first Library build.

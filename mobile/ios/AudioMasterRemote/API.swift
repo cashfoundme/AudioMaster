@@ -234,6 +234,30 @@ struct RemoteAPI {
         try check(response, data: data)
         return try JSONDecoder().decode(JobStatus.self, from: data)
     }
+    func archiveMasters(_ job: String) async throws -> [String: Int] { try await json("v1/jobs/\(job)/archive", method: "POST") }
+    func library() async throws -> LibrarySnapshot { try await json("v1/library") }
+    func refreshLibrary() async throws -> LibrarySnapshot { try await json("v1/library/refresh", method: "POST") }
+    func editLibrary(_ edit: LibraryEdit) async throws -> LibrarySnapshot {
+        try await json("v1/library/edit", method: "POST", body: JSONEncoder().encode(edit))
+    }
+    func libraryAudio(_ id: String, name: String) async throws -> URL {
+        guard id.count == 32, id.allSatisfy({ $0.isHexDigit }),
+              !name.isEmpty, !name.contains("/"), !name.contains("\\"), name != ".", name != ".." else {
+            throw RemoteError(message: "Invalid library file")
+        }
+        let s = session()
+        defer { s.finishTasksAndInvalidate() }
+        let (tmp, response) = try await s.download(for: request("v1/library/audio/\(id)"))
+        try check(response)
+        let size = try tmp.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
+        guard size > 0, size <= 512 * 1024 * 1024 else { throw RemoteError(message: "Invalid library audio size") }
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let destination = folder.appendingPathComponent(name)
+        do { try FileManager.default.moveItem(at: tmp, to: destination) }
+        catch { try? FileManager.default.removeItem(at: folder); throw error }
+        return destination
+    }
     func download(job: String, file: String, name: String) async throws -> URL {
         guard !name.isEmpty, !name.contains("/"), !name.contains("\\"), name != ".", name != ".." else { throw RemoteError(message: "Invalid output name") }
         let s = session()

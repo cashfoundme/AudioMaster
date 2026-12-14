@@ -325,8 +325,8 @@ final class Workspace: ObservableObject {
         maxOffset = 1.5; albumMode = true; saveDefaults()
     }
     var diagnostics: String {
-        let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.2.4"
-        let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "6"
+        let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.2.5"
+        let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "7"
         let checkTime = checkedAt.map { ISO8601DateFormatter().string(from: $0) } ?? "Never"
         let transport = URLComponents(string: address)?.scheme == "https" ? "HTTPS" : (address.isEmpty ? "Not set" : "HTTP (private LAN/VPN)")
         let currentJob = status.flatMap { ["uploading", "queued", "running", "complete", "failed", "cancelled"].contains($0.state) ? $0.state : "Unknown" } ?? "Idle"
@@ -360,11 +360,22 @@ final class Workspace: ObservableObject {
         \(recentEvents.isEmpty ? "None" : recentEvents.joined(separator: "\n"))
         """
     }
-    func importFiles(_ urls: [URL], asReference: Bool) {
+    func archiveMasters() async {
+        guard canDownload, !busy, !transfersActive, let id = activeID, let api = activeAPI else { return }
+        busy = true
+        defer { busy = false }
+        do {
+            let result = try await api.archiveMasters(id)
+            message = "Saved \(result["saved"] ?? 0) to Mac Library; \(result["skipped"] ?? 0) existing files skipped."
+        } catch { self.error = error.localizedDescription }
+    }
+
+    func importFiles(_ urls: [URL], asReference: Bool, cleanupDownloaded: Bool = false) {
         record("Picker returned \(urls.count) item(s); reference=\(asReference)")
         guard !locked else {
             record("Import blocked: active workspace job")
             error = "Finish or clear the current job before importing audio."
+            if cleanupDownloaded { for url in urls { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) } }
             return
         }
         importing = true
@@ -373,7 +384,10 @@ final class Workspace: ObservableObject {
         message = asReference ? "Importing reference…" : "Importing audio files…"
         let limit = asReference ? 1 : 20 - tracks.count
         Task {
-            defer { importing = false }
+            defer {
+                importing = false
+                if cleanupDownloaded { for url in urls { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) } }
+            }
             do {
                 let staged = try await Task.detached(priority: .userInitiated) {
                     try AudioImport.stage(urls, limit: limit)
@@ -818,8 +832,14 @@ struct WorkspaceView: View {
                 .tabItem { Label("Master", systemImage: "slider.horizontal.3") }.tag(1)
             NavigationStack { DeviceSetupView(model: model, health: $healthTab) }
             .tabItem { Label("Mac", systemImage: "desktopcomputer") }.tag(2)
+            LibraryView(workspace: model, active: tab == 3) { url in
+                model.importFiles([url], asReference: false, cleanupDownloaded: true)
+                stage = .analyze
+                tab = 0
+            }.tabItem { Label("Library", systemImage: "rectangle.stack") }.tag(3)
         }
         .preferredColorScheme(tab == 1 ? nil : .dark)
+        .onChange(of: tab) { _, selected in if selected == 3 { model.stopPlaying() } }
         .onChange(of: model.completedMasterJob) { _, id in
             stage = stage.afterMasterCompletion(id != nil)
             if id != nil { tab = 0 }
@@ -1534,6 +1554,12 @@ struct WorkspaceView: View {
                     exportSheet = ExportSheet(urls: model.deliveryFiles.compactMap { model.exports[$0.0] })
                 }.buttonStyle(.bordered).disabled(sharing)
             }
+            if model.canDownload {
+                Button("Save masters to Mac Library", systemImage: "rectangle.stack.badge.plus") {
+                    Task { await model.archiveMasters() }
+                }.buttonStyle(.bordered).disabled(model.busy || model.transfersActive)
+                if !model.message.isEmpty { Text(model.message).font(.subheadline).foregroundStyle(.secondary) }
+            }
             deliveryContent
             if model.results.contains(where: { !$0.warnings.isEmpty }) {
                 Label("Review track analysis for delivery warnings and target differences.", systemImage: "exclamationmark.triangle")
@@ -2194,8 +2220,8 @@ private struct SettingsScreen: View {
                         Spacer()
                     }.padding().navigationTitle("About")
                 }
-                LabeledContent("Version", value: Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.2.4")
-                LabeledContent("Build", value: Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "6")
+                LabeledContent("Version", value: Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.2.5")
+                LabeledContent("Build", value: Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "7")
                 Button(action: replay) { Label("Replay Introduction", systemImage: "sparkles") }
             }
             Section("Updates & feedback") {

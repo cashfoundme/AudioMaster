@@ -21,6 +21,7 @@ import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlsplit
+from catalogue import Catalogue, CatalogueError
 
 API = 1
 MAX_FILE = 512 * 1024 * 1024
@@ -194,6 +195,7 @@ class Bridge:
         self.worker = threading.Lock()
         self.env = dict(os.environ, MASTERING_PROJECT_DIR=str(PROJECT), RUST_LOG="off", NO_COLOR="1")
         self.album_json = None
+        self.catalogue = None
 
     def get(self, job_id):
         with self.lock:
@@ -390,6 +392,32 @@ class Handler(BaseHTTPRequestHandler):
             raise APIError(401, "Invalid pairing token")
         if self.command == "GET" and parts == ["v1", "health"]:
             return self.send_json(dict(api=API, service="AudioMaster", max_tracks=MAX_TRACKS, max_file_bytes=MAX_FILE))
+        if parts[:2] == ["v1", "library"]:
+            catalogue = bridge.catalogue
+            if catalogue is None:
+                if self.command == "GET" and len(parts) == 2:
+                    return self.send_json(dict(enabled=False, scanning=False, notice="Run Configure-Library.command on the Mac, then restart the server.", scanned_at=None, revision=0, tracks=[], releases=[]))
+                raise APIError(404, "Library is not configured")
+            if self.command == "GET" and len(parts) == 2:
+                return self.send_json(catalogue.snapshot())
+            if self.command == "POST" and parts[2:] == ["refresh"]:
+                catalogue.wake.set()
+                return self.send_json(catalogue.snapshot())
+            if self.command == "POST" and parts[2:] == ["edit"]:
+                try:
+                    data = json.loads(self.rfile.read(self.length(MAX_JSON)))
+                except (ValueError, UnicodeError):
+                    raise APIError(400, "Invalid edit JSON")
+                return self.send_json(catalogue.edit(data))
+            if self.command == "GET" and len(parts) == 4 and parts[2] == "audio":
+                with catalogue.open_audio(parts[3]) as f:
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/octet-stream")
+                    self.send_header("Content-Length", str(os.fstat(f.fileno()).st_size))
+                    self.end_headers()
+                    shutil.copyfileobj(f, self.wfile, length=256 * 1024)
+                return
+            raise APIError(404, "Unknown library route")
         if self.command == "GET" and parts == ["v1", "backends"]:
             # Serialize probes, avoid competing with a running mastering job.
             if not bridge.worker.acquire(blocking=False):
@@ -444,6 +472,25 @@ class Handler(BaseHTTPRequestHandler):
                         job.bytes -= size
                         job.inputs[index].unlink(missing_ok=True)
             return self.send_json(job.snapshot())
+        if self.command == "POST" and tail == ["archive"]:
+            if bridge.catalogue is None:
+                raise APIError(404, "Configure the Library folders on the Mac first")
+            with job.lock:
+                if job.state != "complete" or job.spec["mode"] == "analyze":
+                    raise APIError(409, "No completed masters to save")
+                outputs = []
+                for result in job.results:
+                    output_id = result.get("output_id")
+                    if output_id not in job.files:
+                        continue
+                    path, label = job.files[output_id]
+                    delivered = result.get("delivered") or {}
+                    measurements = {key: value for key, value in {
+                        "lufs": delivered.get("lufs_integrated"), "true_peak": delivered.get("true_peak_db"),
+                        "target": result.get("assigned_target_lufs")}.items()
+                        if isinstance(value, (int, float)) and math.isfinite(value)}
+                    outputs.append((path, label, measurements))
+                return self.send_json(bridge.catalogue.archive(outputs))
         if self.command == "POST" and tail == ["start"]:
             bridge.begin(job)
             return self.send_json(job.snapshot(), 202)
@@ -478,7 +525,7 @@ class Handler(BaseHTTPRequestHandler):
         self.connection.settimeout(60)
         try:
             self.dispatch()
-        except APIError as exc:
+        except (APIError, CatalogueError) as exc:
             self.send_json({"error": str(exc)}, exc.status)
         except (BrokenPipeError, ConnectionResetError, TimeoutError):
             pass
@@ -504,6 +551,7 @@ def main():
     parser.add_argument("--no-discovery", action="store_true", help="Do not announce a Mac service with Bonjour")
     parser.add_argument("--no-pair-code", action="store_true", help="Disable the temporary six-digit pairing window")
     parser.add_argument("--token-file", type=Path, default=Path.home() / ".audiomaster-remote" / "token")
+    parser.add_argument("--library-config", type=Path, default=Path.home() / ".audiomaster-remote" / "library.json")
     args = parser.parse_args()
     if args.bind not in ("127.0.0.1", "localhost") and not args.cert and not args.allow_insecure_lan:
         parser.error("Non-loopback HTTP requires --allow-insecure-lan or TLS")
@@ -517,6 +565,12 @@ def main():
         parser.error("Pairing token must contain at least 24 characters")
     with tempfile.TemporaryDirectory(prefix="audiomaster-remote-") as root:
         bridge = Bridge(cli, Path(root), token)
+        try:
+            bridge.catalogue = Catalogue.from_config(args.library_config.expanduser())
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            print(f"Library configuration unavailable ({type(exc).__name__}); mastering remains available.", flush=True)
+        if bridge.catalogue:
+            bridge.catalogue.start(bridge.worker)
         if not args.no_pair_code:
             bridge.pairing = PairingWindow()
         with Server((args.bind, args.port), Handler) as http:
@@ -545,6 +599,9 @@ def main():
                 if announcement:
                     announcement.terminate()
                     announcement.wait()
+                if bridge.catalogue:
+                    bridge.catalogue.stop.set()
+                    bridge.catalogue.wake.set()
                 for job in list(bridge.jobs.values()):
                     job.terminate()
 

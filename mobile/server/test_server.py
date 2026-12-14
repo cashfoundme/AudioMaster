@@ -10,6 +10,8 @@ import urllib.error
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from unittest.mock import patch
+from catalogue import Catalogue
 
 from server import Bridge, Handler, Server, validate, APIError, PairingWindow, persistent_token, backend_status
 
@@ -99,6 +101,27 @@ class ContractTests(unittest.TestCase):
                 return value
             time.sleep(0.05)
         self.fail("Job timed out")
+
+    def test_library_http(self):
+        self.rejected(401, "/library", token="invalid")
+        self.assertFalse(self.request("/library")["enabled"])
+        root = Path(self.tmp.name)
+        original, mastered = root / "original", root / "mastered"
+        original.mkdir(); mastered.mkdir()
+        self.bridge.catalogue = Catalogue(original, mastered, root / "library.json")
+        path = original / "a.wav"
+        path.write_bytes(b"audio")
+        os.utime(path, (time.time()-3, time.time()-3))
+        with patch("catalogue.probe", return_value=dict(duration=2, title="a", artist="")):
+            self.bridge.catalogue.scan()
+        data = self.request("/library")
+        self.assertTrue(data["enabled"])
+        self.assertEqual(self.request("/library/audio/" + data["tracks"][0]["id"], raw=True), b"audio")
+        self.rejected(401, "/library/audio/" + data["tracks"][0]["id"], token="invalid")
+        self.rejected(404, "/library/audio/" + "x"*32)
+        edit = self.request("/library/edit", "POST", {"action": "create", "revision": data["revision"], "title": "EP", "kind": "ep"})
+        self.assertEqual(edit["releases"][0]["title"], "EP")
+        self.rejected(409, "/library/edit", "POST", {"action": "create", "revision": 0, "title": "stale", "kind": "ep"})
 
     def test_auth_and_validation(self):
         self.rejected(401, "/health", token="bad")
