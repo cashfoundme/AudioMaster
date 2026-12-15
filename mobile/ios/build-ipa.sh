@@ -5,7 +5,7 @@ command -v xcodebuild >/dev/null || { echo "Xcode 26 or later on macOS is requir
 python3 check-mastering-contract.py
 build_dir="$(mktemp -d)"
 trap 'rm -rf "$build_dir"' EXIT
-xcrun --sdk macosx swiftc -swift-version 5 AudioMasterRemote/AudioImport.swift AudioMasterRemote/AnalysisPresentation.swift tests/ImportTests.swift -o "$build_dir/test-import"
+xcrun --sdk macosx swiftc -swift-version 5 AudioMasterRemote/AudioImport.swift AudioMasterRemote/AnalysisPresentation.swift AudioMasterRemote/LibraryQueue.swift tests/ImportTests.swift -o "$build_dir/test-import"
 "$build_dir/test-import"
 xcodebuild -project AudioMasterRemote.xcodeproj -scheme AudioMasterRemote -configuration Release \
   -sdk iphoneos -destination 'generic/platform=iOS' -derivedDataPath "$build_dir/Derived" \

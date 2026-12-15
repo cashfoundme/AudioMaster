@@ -2,6 +2,7 @@ import SwiftUI
 import PhotosUI
 import AVFoundation
 import AVKit
+import MediaPlayer
 import CryptoKit
 import UIKit
 import UniformTypeIdentifiers
@@ -99,7 +100,7 @@ private struct TrackActionTarget: Identifiable {
 }
 
 @MainActor
-private final class LibraryModel: ObservableObject {
+private final class LibraryModel: NSObject, ObservableObject, AVAudioPlayerDelegate {
     @Published var snapshot: LibrarySnapshot?
     @Published var online = false
     @Published var editing = false
@@ -137,9 +138,8 @@ private final class LibraryModel: ObservableObject {
         if let reason = notification.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt,
            reason == AVAudioSession.RouteChangeReason.oldDeviceUnavailable.rawValue {
             // Don't unexpectedly continue through the speaker after unplugging headphones.
-            player?.pause()
-            playing = false
-            resumeAfterScrub = false
+            pauseForSystem()
+            resumeAfterInterruption = false
         }
     }
     @Published var autoMatching = false
@@ -151,6 +151,20 @@ private final class LibraryModel: ObservableObject {
     var player: AVAudioPlayer?
     private var audioURL: URL?
     private var playbackTask: Task<Void, Never>?
+    private var playbackAPI: RemoteAPI?
+    private var commandTargets: [(MPRemoteCommand, Any)] = []
+    private var commandGeneration = UUID()
+    private var resumeAfterInterruption = false
+    private var transferTaskID = UIBackgroundTaskIdentifier.invalid
+    private var prefetchTask: Task<Void, Never>?
+    private var prefetchID = UUID()
+    private struct CachedAudio {
+        let trackID: String
+        let master: Bool
+        let url: URL
+    }
+    private var prefetched: CachedAudio?
+    private var prefetchTarget: String?
     private var key = ""
     private var generation = UUID()
     @Published private(set) var queue: [LibraryTrack] = []
@@ -161,6 +175,36 @@ private final class LibraryModel: ObservableObject {
         if next, let index = queue.firstIndex(where: { $0.id == current?.id }) {
             queue.insert(track, at: index + 1)
         } else { queue.append(track) }
+        queueChanged()
+    }
+
+    var upcoming: [LibraryTrack] {
+        LibraryQueueOrder.upcoming(queue, current: current?.id)
+    }
+
+    func moveUpcoming(from offsets: IndexSet, to destination: Int) {
+        replaceUpcoming(LibraryQueueOrder.moving(upcoming, from: offsets, to: destination))
+    }
+
+    func removeUpcoming(at offsets: IndexSet) {
+        replaceUpcoming(LibraryQueueOrder.removing(upcoming, at: offsets))
+    }
+
+    func removeUpcoming(_ track: LibraryTrack) {
+        replaceUpcoming(upcoming.filter { $0.id != track.id })
+    }
+
+    func clearUpcoming() { replaceUpcoming([]) }
+
+    private func replaceUpcoming(_ next: [LibraryTrack]) {
+        queue = LibraryQueueOrder.replacingUpcoming(queue, current: current?.id, with: next)
+        queueChanged()
+    }
+
+    private func queueChanged() {
+        refreshRemoteCommands()
+        publishNowPlaying()
+        prefetchNext()
     }
 
     private var cacheURL: URL? {
@@ -256,85 +300,193 @@ private final class LibraryModel: ObservableObject {
 
     func play(_ track: LibraryTrack, master: Bool, api: RemoteAPI, queue tracks: [LibraryTrack]? = nil, resume: Double = 0) {
         if let tracks { queue = tracks }
+        // Maintain an actual queue even when starting a single song or changing versions.
+        if !queue.contains(where: { $0.id == track.id }) { queue = [track] }
         playbackTask?.cancel()
+        endTransferTask()
+        let cached = prefetched.flatMap { $0.trackID == track.id && $0.master == master ? $0.url : nil }
+        if cached != nil { prefetched = nil } // ownership moves to the active player
+        cancelPrefetch()
         waveformTask?.cancel(); waveform = nil
         artworkTask?.cancel(); embeddedArtwork = nil; artworkColors = LibraryArtworkPalette.fallback
-        scrubbing = false; resumeAfterScrub = false
+        scrubbing = false; resumeAfterScrub = false; resumeAfterInterruption = false
         let request = UUID()
         playbackID = request
+        player?.delegate = nil
         player?.stop()
         player = nil
         cleanupAudio()
         current = track
         refreshOutputRoute()
         currentMaster = master
+        playbackAPI = api
         playing = false
         position = 0
         length = 0
         loading = true
+        refreshRemoteCommands()
+        publishNowPlaying()
         let id = master ? track.master_id : track.id
         let name = master ? track.master_name : track.name
-        guard let id, let name else { loading = false; return }
+        guard let id, let name else {
+            if let cached { removeAudio(cached) }
+            playbackFailed(RemoteError(message: "The selected audio version is unavailable."))
+            return
+        }
+        // A prefetched file starts synchronously rather than losing the audio
+        // background assertion between tracks.
+        if let cached {
+            do { try startAudio(cached, resume: resume, request: request) }
+            catch { playbackFailed(error) }
+            return
+        }
+        beginTransferTask(request: request)
         playbackTask = Task {
+            defer { if playbackID == request { endTransferTask() } }
             do {
                 let url = try await api.libraryAudio(id, name: name)
-                guard !Task.isCancelled, playbackID == request else {
-                    try? FileManager.default.removeItem(at: url.deletingLastPathComponent())
-                    return
-                }
-                audioURL = url
-                try AVAudioSession.sharedInstance().setCategory(.playback)
-                try AVAudioSession.sharedInstance().setActive(true)
-                refreshOutputRoute()
-                let next = try AVAudioPlayer(contentsOf: url)
-                next.prepareToPlay()
-                player = next
-                length = next.duration
-                next.currentTime = min(max(0, resume), max(0, next.duration - 0.1))
-                position = next.currentTime
-                playing = next.play()
-                loading = false
-                artworkTask = Task {
-                    let asset = AVURLAsset(url: url)
-                    guard let metadata = try? await asset.load(.commonMetadata),
-                          let item = AVMetadataItem.metadataItems(from: metadata, filteredByIdentifier: .commonIdentifierArtwork).first,
-                          let data = try? await item.load(.dataValue),
-                          data.count <= 20 * 1024 * 1024,
-                          !Task.isCancelled, playbackID == request else { return }
-                    guard let source = CGImageSourceCreateWithData(data as CFData, nil),
-                          let image = CGImageSourceCreateThumbnailAtIndex(source, 0, [
-                            kCGImageSourceCreateThumbnailFromImageAlways: true,
-                            kCGImageSourceCreateThumbnailWithTransform: true,
-                            kCGImageSourceThumbnailMaxPixelSize: 640
-                          ] as CFDictionary) else { return }
-                    artworkColors = LibraryArtworkPalette.colors(from: image)
-                    embeddedArtwork = UIImage(cgImage: image)
-                }
-                waveformTask = Task {
-                    let reader = Task.detached(priority: .utility) { try WaveformEnvelope.read(url, count: 120) }
-                    let envelope = await withTaskCancellationHandler(operation: { try? await reader.value }, onCancel: { reader.cancel() })
-                    guard !Task.isCancelled, playbackID == request else { return }
-                    waveform = envelope
-                }
+                guard !Task.isCancelled, playbackID == request else { removeAudio(url); return }
+                try startAudio(url, resume: resume, request: request)
             } catch {
                 guard !Task.isCancelled, playbackID == request else { return }
-                loading = false
-                cleanupAudio()
-                self.error = error.localizedDescription
+                playbackFailed(error)
             }
         }
     }
+
+    private func startAudio(_ url: URL, resume: Double, request: UUID) throws {
+        audioURL = url
+        let session = AVAudioSession.sharedInstance()
+        try session.setCategory(.playback)
+        try session.setActive(true)
+        refreshOutputRoute()
+        let next = try AVAudioPlayer(contentsOf: url)
+        next.delegate = self
+        next.prepareToPlay()
+        player = next
+        length = next.duration
+        next.currentTime = min(max(0, resume), max(0, next.duration - 0.1))
+        position = next.currentTime
+        guard next.play() else { throw RemoteError(message: "iOS could not start audio playback.") }
+        playing = true
+        loading = false
+        installRemoteCommands()
+        refreshRemoteCommands()
+        publishNowPlaying()
+        prefetchNext()
+        artworkTask = Task {
+            let asset = AVURLAsset(url: url)
+            guard let metadata = try? await asset.load(.commonMetadata),
+                  let item = AVMetadataItem.metadataItems(from: metadata, filteredByIdentifier: .commonIdentifierArtwork).first,
+                  let data = try? await item.load(.dataValue),
+                  data.count <= 20 * 1024 * 1024,
+                  !Task.isCancelled, playbackID == request else { return }
+            guard let source = CGImageSourceCreateWithData(data as CFData, nil),
+                  let image = CGImageSourceCreateThumbnailAtIndex(source, 0, [
+                    kCGImageSourceCreateThumbnailFromImageAlways: true,
+                    kCGImageSourceCreateThumbnailWithTransform: true,
+                    kCGImageSourceThumbnailMaxPixelSize: 640
+                  ] as CFDictionary) else { return }
+            artworkColors = LibraryArtworkPalette.colors(from: image)
+            embeddedArtwork = UIImage(cgImage: image)
+            publishNowPlaying()
+        }
+        waveformTask = Task {
+            let reader = Task.detached(priority: .utility) { try WaveformEnvelope.read(url, count: 120) }
+            let envelope = await withTaskCancellationHandler(operation: { try? await reader.value }, onCancel: { reader.cancel() })
+            guard !Task.isCancelled, playbackID == request else { return }
+            waveform = envelope
+        }
+    }
+
+    private func playbackFailed(_ failure: Error) {
+        player?.delegate = nil
+        player?.stop()
+        player = nil
+        loading = false
+        playing = false
+        cleanupAudio()
+        cancelPrefetch()
+        removeRemoteCommands()
+        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+        error = failure.localizedDescription
+    }
+
+    // Only one additional track is downloaded, into the same temporary,
+    // authenticated file storage as the active track. There is no bulk cache.
+    private func prefetchNext() {
+        guard player != nil, let api = playbackAPI, let next = upcoming.first(where: \.available) else {
+            cancelPrefetch()
+            return
+        }
+        let master = currentMaster && next.master_id != nil
+        let id = master ? next.master_id : next.id
+        let name = master ? next.master_name : next.name
+        guard let id, let name else { cancelPrefetch(); return }
+        let target = next.id + (master ? ":master" : ":source")
+        if prefetchTarget == target { return }
+        cancelPrefetch()
+        prefetchTarget = target
+        let expected = prefetchID
+        prefetchTask = Task {
+            do {
+                let url = try await api.libraryAudio(id, name: name)
+                guard !Task.isCancelled, prefetchID == expected else { removeAudio(url); return }
+                prefetched = CachedAudio(trackID: next.id, master: master, url: url)
+            } catch {
+                if prefetchID == expected { prefetchTarget = nil }
+                // A failed look-ahead should not interrupt the current song.
+            }
+        }
+    }
+
+    private func cancelPrefetch() {
+        prefetchID = UUID()
+        prefetchTask?.cancel()
+        prefetchTask = nil
+        prefetchTarget = nil
+        if let prefetched { removeAudio(prefetched.url) }
+        prefetched = nil
+    }
+
+    private func beginTransferTask(request: UUID) {
+        transferTaskID = UIApplication.shared.beginBackgroundTask(withName: "AudioMaster next audio") { [weak self] in
+            Task { @MainActor in
+                guard let self, self.playbackID == request, self.transferTaskID != .invalid, self.loading else { return }
+                self.playbackTask?.cancel()
+                self.playbackID = UUID()
+                self.playbackFailed(RemoteError(message: "The next track could not finish downloading in the background."))
+                self.endTransferTask()
+            }
+        }
+    }
+
+    private func endTransferTask() {
+        guard transferTaskID != .invalid else { return }
+        UIApplication.shared.endBackgroundTask(transferTaskID)
+        transferTaskID = .invalid
+    }
+
     private var playbackID = UUID()
+    private func removeAudio(_ url: URL) {
+        try? FileManager.default.removeItem(at: url.deletingLastPathComponent())
+    }
+
     private func cleanupAudio() {
-        if let audioURL { try? FileManager.default.removeItem(at: audioURL.deletingLastPathComponent()) }
+        if let audioURL { removeAudio(audioURL) }
         audioURL = nil
     }
+
     func stop() {
+        let ownedSession = player != nil || !commandTargets.isEmpty
         playbackID = UUID()
         playbackTask?.cancel()
+        endTransferTask()
+        cancelPrefetch()
         waveformTask?.cancel(); waveform = nil
         artworkTask?.cancel(); embeddedArtwork = nil; artworkColors = LibraryArtworkPalette.fallback
-        scrubbing = false; resumeAfterScrub = false
+        scrubbing = false; resumeAfterScrub = false; resumeAfterInterruption = false
+        player?.delegate = nil
         player?.stop()
         player = nil
         cleanupAudio()
@@ -344,17 +496,69 @@ private final class LibraryModel: ObservableObject {
         position = 0
         length = 0
         queue = []
+        playbackAPI = nil
+        removeRemoteCommands()
+        if ownedSession {
+            try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+        }
     }
+
     func toggle() {
         guard let player, !scrubbing else { return }
-        if player.isPlaying { player.pause(); playing = false }
-        else { if player.currentTime >= player.duration - 0.05 { player.currentTime = 0 }; playing = player.play() }
+        if player.isPlaying { pauseForSystem() }
+        else { resumePlayback() }
     }
+
+    private func resumePlayback() {
+        guard let player, !scrubbing, !loading else { return }
+        resumeAfterInterruption = false
+        do {
+            try AVAudioSession.sharedInstance().setActive(true)
+            if player.currentTime >= player.duration - 0.05 || position >= length - 0.05 {
+                player.currentTime = 0
+            }
+            position = player.currentTime
+            playing = player.play()
+            if playing { prefetchNext() }
+        } catch { self.error = error.localizedDescription; playing = false }
+        refreshRemoteCommands()
+        publishNowPlaying()
+    }
+
+    private func pauseForSystem() {
+        resumeAfterInterruption = false
+        resumeAfterScrub = false
+        player?.pause()
+        playing = false
+        if !scrubbing, let player { position = player.currentTime }
+        refreshRemoteCommands()
+        publishNowPlaying()
+    }
+
+    func handleInterruption(_ notification: Notification) {
+        guard let raw = notification.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
+              let type = AVAudioSession.InterruptionType(rawValue: raw), player != nil else { return }
+        switch type {
+        case .began:
+            let shouldResume = playing && !scrubbing
+            pauseForSystem()
+            resumeAfterInterruption = shouldResume
+        case .ended:
+            let options = AVAudioSession.InterruptionOptions(rawValue: notification.userInfo?[AVAudioSessionInterruptionOptionKey] as? UInt ?? 0)
+            let shouldResume = resumeAfterInterruption && options.contains(.shouldResume)
+            resumeAfterInterruption = false
+            if shouldResume { resumePlayback() }
+        @unknown default: break
+        }
+    }
+
     func beginScrub() {
         guard let player, !scrubbing else { return }
         resumeAfterScrub = player.isPlaying
         scrubbing = true
         player.pause()
+        refreshRemoteCommands()
+        publishNowPlaying()
     }
 
     func previewScrub(_ value: Double) {
@@ -372,24 +576,164 @@ private final class LibraryModel: ObservableObject {
         player.currentTime = min(position, player.duration)
         if resume && player.currentTime < player.duration { playing = player.play() }
         else { playing = false }
+        refreshRemoteCommands()
+        publishNowPlaying()
     }
 
-    func tick(api: RemoteAPI?) {
-        guard let player, !scrubbing else { return }
+    private func remoteSeek(_ value: Double) {
+        guard value.isFinite, let player, !loading, !scrubbing else { return }
+        let wasPlaying = player.isPlaying
+        player.currentTime = min(max(0, value), player.duration)
         position = player.currentTime
-        let isPlaying = player.isPlaying
-        let finished = playing && !isPlaying
-        // Only publish real playback-state transitions, not four identical
-        // values per second. Playhead updates belong solely to the timeline.
-        if playing != isPlaying { playing = isPlaying }
-        if finished, repeatOne { player.currentTime = 0; playing = player.play() }
-        else if finished, let api { step(1, api: api) }
+        if wasPlaying && player.currentTime >= player.duration {
+            player.pause()
+            playing = false
+        }
+        refreshRemoteCommands()
+        publishNowPlaying()
     }
+
+    func tick() {
+        guard let player, !scrubbing else { return }
+        if playing || position < length - 0.05 { position = player.currentTime }
+        // Completion is delivered by AVAudioPlayerDelegate even with the screen
+        // locked. The foreground timer only updates the visible playhead.
+    }
+
+    func audioPlayerDidFinishPlaying(_ ended: AVAudioPlayer, successfully flag: Bool) {
+        guard player === ended else { return }
+        if !flag {
+            playbackFailed(RemoteError(message: "Audio playback ended with a decoding error."))
+            return
+        }
+        if repeatOne {
+            ended.currentTime = 0
+            position = 0
+            playing = ended.play()
+        } else if upcoming.contains(where: \.available), let api = playbackAPI {
+            step(1, api: api)
+            return
+        } else {
+            playing = false
+            position = length
+            cancelPrefetch()
+        }
+        refreshRemoteCommands()
+        publishNowPlaying()
+    }
+
+    func audioPlayerDecodeErrorDidOccur(_ ended: AVAudioPlayer, error failure: Error?) {
+        guard player === ended else { return }
+        playbackFailed(failure ?? RemoteError(message: "Could not decode this audio file."))
+    }
+
+    func previous(api: RemoteAPI) {
+        guard let player, !loading, !scrubbing else { return }
+        if player.currentTime > 3 || LibraryQueueOrder.adjacent(queue, current: current?.id, direction: -1, available: \.available) == nil {
+            remoteSeek(0)
+        } else { step(-1, api: api) }
+    }
+
     func step(_ delta: Int, api: RemoteAPI) {
-        guard let current, let i = queue.firstIndex(where: { $0.id == current.id }), queue.indices.contains(i + delta) else { return }
-        let track = queue[i + delta]
+        guard let track = LibraryQueueOrder.adjacent(queue, current: current?.id, direction: delta, available: \.available) else { return }
         play(track, master: currentMaster && track.master_id != nil, api: api)
     }
+
+    // The shared iOS media session exposes the actual player to the OS.
+    // Only the Library owns these targets, and stops/cleans them on tab exit.
+    private func installRemoteCommands() {
+        guard commandTargets.isEmpty else { return }
+        let center = MPRemoteCommandCenter.shared()
+        let expected = commandGeneration
+        func add(_ command: MPRemoteCommand, action: @escaping @MainActor (LibraryModel, MPRemoteCommandEvent) -> Void) {
+            let target = command.addTarget { [weak self] event in
+                guard self != nil else { return .commandFailed }
+                Task { @MainActor [weak self] in
+                    guard let self, self.commandGeneration == expected else { return }
+                    action(self, event)
+                }
+                return .success
+            }
+            commandTargets.append((command, target))
+        }
+        add(center.playCommand) { model, _ in model.resumePlayback() }
+        add(center.pauseCommand) { model, _ in model.pauseForSystem() }
+        add(center.togglePlayPauseCommand) { model, _ in model.toggle() }
+        add(center.nextTrackCommand) { model, _ in
+            if let api = model.playbackAPI { model.step(1, api: api) }
+        }
+        add(center.previousTrackCommand) { model, _ in
+            if let api = model.playbackAPI { model.previous(api: api) }
+        }
+        add(center.changePlaybackPositionCommand) { model, event in
+            if let seek = event as? MPChangePlaybackPositionCommandEvent { model.remoteSeek(seek.positionTime) }
+        }
+    }
+
+    private func refreshRemoteCommands() {
+        guard !commandTargets.isEmpty else { return }
+        let center = MPRemoteCommandCenter.shared()
+        let ready = player != nil && !loading && !scrubbing
+        center.playCommand.isEnabled = ready && !playing
+        center.pauseCommand.isEnabled = ready && playing
+        center.togglePlayPauseCommand.isEnabled = ready
+        center.changePlaybackPositionCommand.isEnabled = ready
+        center.nextTrackCommand.isEnabled = ready && upcoming.contains(where: \.available)
+        center.previousTrackCommand.isEnabled = ready
+    }
+
+    private func removeRemoteCommands() {
+        commandGeneration = UUID()
+        guard !commandTargets.isEmpty else { return }
+        for (command, target) in commandTargets {
+            command.removeTarget(target)
+            command.isEnabled = false
+        }
+        commandTargets = []
+        MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
+    }
+
+    private lazy var defaultSystemArtwork: UIImage = {
+        let size = CGSize(width: 512, height: 512)
+        return UIGraphicsImageRenderer(size: size).image { context in
+            let cg = context.cgContext
+            cg.setFillColor(UIColor(red: 0.025, green: 0.04, blue: 0.08, alpha: 1).cgColor)
+            cg.fill(CGRect(origin: .zero, size: size))
+            cg.setFillColor(UIColor(white: 0.055, alpha: 1).cgColor)
+            cg.fillEllipse(in: CGRect(x: 16, y: 16, width: 480, height: 480))
+            for i in 0..<12 {
+                let inset = CGFloat(26 + i * 11)
+                cg.setStrokeColor(UIColor(white: 1, alpha: i % 3 == 0 ? 0.16 : 0.07).cgColor)
+                cg.strokeEllipse(in: CGRect(x: inset, y: inset, width: 512 - 2 * inset, height: 512 - 2 * inset))
+            }
+            cg.setFillColor(UIColor(libraryAccent).cgColor)
+            cg.fillEllipse(in: CGRect(x: 179, y: 179, width: 154, height: 154))
+            cg.setFillColor(UIColor.black.cgColor)
+            cg.fillEllipse(in: CGRect(x: 247, y: 247, width: 18, height: 18))
+        }
+    }()
+
+    private func publishNowPlaying() {
+        guard !commandTargets.isEmpty, let current else { return }
+        let cover = embeddedArtwork ?? defaultSystemArtwork
+        let elapsed = player?.isPlaying == true ? (player?.currentTime ?? position) : position
+        var info: [String: Any] = [
+            MPMediaItemPropertyTitle: current.title,
+            MPMediaItemPropertyArtist: current.artist.isEmpty ? "AudioMaster" : current.artist,
+            MPMediaItemPropertyPlaybackDuration: length,
+            MPMediaItemPropertyArtwork: MPMediaItemArtwork(boundsSize: cover.size) { _ in cover },
+            MPNowPlayingInfoPropertyElapsedPlaybackTime: min(max(0, elapsed), length),
+            MPNowPlayingInfoPropertyPlaybackRate: player?.isPlaying == true ? 1.0 : 0.0,
+            MPNowPlayingInfoPropertyDefaultPlaybackRate: 1.0,
+            MPNowPlayingInfoPropertyMediaType: MPNowPlayingInfoMediaType.audio.rawValue,
+            MPNowPlayingInfoPropertyPlaybackQueueCount: queue.count
+        ]
+        if let index = queue.firstIndex(where: { $0.id == current.id }) {
+            info[MPNowPlayingInfoPropertyPlaybackQueueIndex] = index
+        }
+        MPNowPlayingInfoCenter.default().nowPlayingInfo = info
+    }
+
 }
 
 struct LibraryView: View {
@@ -397,6 +741,7 @@ struct LibraryView: View {
     let active: Bool
     let sendToWorkspace: (URL) -> Void
     @StateObject private var model = LibraryModel()
+    @Environment(\.scenePhase) private var scenePhase
     @State private var path: [String] = []
     @State private var query = ""
     @State private var filter = "all"
@@ -425,6 +770,7 @@ struct LibraryView: View {
     @State private var coverRelease: String?
     @State private var shareAudio: URL?
     @State private var showQueue = false
+    @State private var queueEditing: EditMode = .inactive
     @State private var matchSearch = ""
     @State private var edgeStartCount: Int?
     private let clock = Timer.publish(every: 0.25, on: .main, in: .common).autoconnect()
@@ -472,9 +818,9 @@ struct LibraryView: View {
         .safeAreaInset(edge: .bottom, spacing: 0) { if model.current != nil { miniPlayer } }
         .background(libraryBackground)
         .tint(libraryAccent)
-        .task(id: "\(active)-\(workspace.address)-\(workspace.token)") {
+        .task(id: "\(active)-\(scenePhase == .active)-\(workspace.address)-\(workspace.token)") {
             model.connect(workspace.token)
-            guard active, let api else { return }
+            guard active, scenePhase == .active, let api else { return }
             while !Task.isCancelled {
                 await model.fetch(api)
                 let waiting = model.snapshot?.enabled == true && (model.snapshot?.scanning == true || model.snapshot?.matching == true || model.snapshot?.scanned_at == nil)
@@ -488,7 +834,16 @@ struct LibraryView: View {
             model.connect(token)
             path = []
         }
-        .onReceive(clock) { _ in if active { model.tick(api: api) } }
+        .onChange(of: workspace.address) { _, _ in
+            if active { model.stop() }
+        }
+        .onReceive(clock) { _ in if active, scenePhase == .active { model.tick() } }
+        .onChange(of: scenePhase) { _, phase in
+            if active, phase != .active { model.endScrub() }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: AVAudioSession.interruptionNotification)) { notification in
+            if active { model.handleInterruption(notification) }
+        }
         .onReceive(NotificationCenter.default.publisher(for: AVAudioSession.routeChangeNotification)) { notification in
             if active { model.handleRouteChange(notification) }
         }
@@ -1171,7 +1526,7 @@ struct LibraryView: View {
         }
         .padding(.horizontal, 12).padding(.vertical, 9)
         .background {
-            LibraryArtworkBackdrop(colors: model.artworkColors, playing: model.playing && !expandedPlayer, compact: true)
+            LibraryArtworkBackdrop(colors: model.artworkColors, playing: model.playing && !expandedPlayer && scenePhase == .active, compact: true)
                 .clipShape(RoundedRectangle(cornerRadius: 24))
         }
         .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 24))
@@ -1216,9 +1571,9 @@ struct LibraryView: View {
                             .frame(width: 44, height: 44)
                     }.accessibilityLabel("Repeat track").accessibilityValue(model.repeatOne ? "On" : "Off")
                     Spacer(minLength: 0)
-                    Button { if let api { model.step(-1, api: api) } } label: {
+                    Button { if let api { model.previous(api: api) } } label: {
                         Image(systemName: "backward.end.fill").font(.title2).frame(minWidth: 44, minHeight: 44)
-                    }.accessibilityLabel("Previous")
+                    }.accessibilityLabel("Previous").disabled(model.player == nil || model.loading)
                     Button { model.toggle() } label: {
                         Image(systemName: model.playing ? "pause.fill" : "play.fill")
                             .font(.system(size: 28, weight: .semibold))
@@ -1228,7 +1583,7 @@ struct LibraryView: View {
                     }.accessibilityLabel(model.playing ? "Pause" : "Play").disabled(model.player == nil)
                     Button { if let api { model.step(1, api: api) } } label: {
                         Image(systemName: "forward.end.fill").font(.title2).frame(minWidth: 44, minHeight: 44)
-                    }.accessibilityLabel("Next")
+                    }.accessibilityLabel("Next").disabled(!model.upcoming.contains(where: \.available) || model.loading)
                     Spacer(minLength: 0)
                     if let current = model.current {
                         Button {
@@ -1264,7 +1619,7 @@ struct LibraryView: View {
             }.padding(22).frame(maxWidth: 640).frame(maxWidth: .infinity)
         }
         .background {
-            LibraryArtworkBackdrop(colors: model.artworkColors, playing: model.playing, compact: false)
+            LibraryArtworkBackdrop(colors: model.artworkColors, playing: model.playing && scenePhase == .active, compact: false)
                 .ignoresSafeArea()
         }
         .preferredColorScheme(.dark)
@@ -1275,39 +1630,87 @@ struct LibraryView: View {
 
     private var playerQueue: some View {
         NavigationStack {
-            ScrollView {
-                LazyVStack(alignment: .leading, spacing: 8) {
-                    if model.queue.isEmpty {
-                        ContentUnavailableView("No queued tracks", systemImage: "list.bullet")
+            List {
+                if let track = model.current {
+                    Section("Now playing") {
+                        HStack(spacing: 12) {
+                            playerArtwork.frame(width: 52, height: 52)
+                                .accessibilityHidden(true)
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text(track.title).font(.headline).foregroundStyle(libraryAccent)
+                                Text(track.artist.isEmpty ? (model.currentMaster ? "Matched master" : "Original recording") : track.artist)
+                                    .font(.subheadline).foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            Button { model.toggle() } label: {
+                                Image(systemName: model.playing ? "pause.circle.fill" : "play.circle.fill")
+                                    .font(.title2).frame(width: 44, height: 44)
+                            }.buttonStyle(.borderless).disabled(model.loading || model.player == nil)
+                                .accessibilityLabel(model.playing ? "Pause" : "Play")
+                        }.padding(.vertical, 5)
                     }
-                    ForEach(model.queue) { track in
+                }
+                Section {
+                    if model.upcoming.isEmpty {
+                        Text("Nothing queued. Add tracks from Library.").font(.subheadline).foregroundStyle(.secondary)
+                    }
+                    ForEach(model.upcoming) { track in
                         Button {
-                            if let api { model.play(track, master: model.currentMaster && track.master_id != nil, api: api) }
+                            if let api, queueEditing != .active {
+                                model.play(track, master: model.currentMaster && track.master_id != nil, api: api)
+                            }
                         } label: {
                             HStack(spacing: 12) {
-                                Image(systemName: track.id == model.current?.id ? "waveform" : "music.note")
-                                    .foregroundStyle(track.id == model.current?.id ? libraryAccent : Color.secondary)
-                                    .frame(width: 36, height: 44)
+                                Image(systemName: "music.note")
+                                    .foregroundStyle(libraryAccent)
+                                    .frame(width: 48, height: 48)
+                                    .background(librarySurface, in: RoundedRectangle(cornerRadius: 8))
                                 VStack(alignment: .leading, spacing: 4) {
-                                    Text(track.title).font(.body.weight(.medium))
-                                    if !track.artist.isEmpty { Text(track.artist).font(.subheadline).foregroundStyle(.secondary) }
+                                    Text(track.title).font(.body.weight(.medium)).foregroundStyle(.primary)
+                                    Text(track.available ? (track.artist.isEmpty ? "Library track" : track.artist) : "Unavailable")
+                                        .font(.subheadline).foregroundStyle(.secondary)
                                 }
                                 Spacer()
-                                if track.id == model.current?.id { Text("Current").font(.caption).foregroundStyle(libraryAccent) }
-                            }.padding(.vertical, 5).contentShape(Rectangle())
-                        }.buttonStyle(.plain).disabled(!model.online || !track.available)
-                        Divider()
+                            }.contentShape(Rectangle()).padding(.vertical, 3)
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(!model.online || !track.available)
+                        .swipeActions(edge: .trailing) {
+                            Button(role: .destructive) { model.removeUpcoming(track) } label: {
+                                Label("Remove", systemImage: "minus.circle")
+                            }
+                        }
                     }
-                }.padding(20)
+                    .onMove { offsets, destination in model.moveUpcoming(from: offsets, to: destination) }
+                    .onDelete { model.removeUpcoming(at: $0) }
+                } header: {
+                    HStack {
+                        Text("Up next · \(model.upcoming.count)")
+                        Spacer()
+                        if !model.upcoming.isEmpty {
+                            Button("Clear") { model.clearUpcoming(); queueEditing = .inactive }
+                                .font(.subheadline.weight(.semibold))
+                                .tint(libraryAccent)
+                                .accessibilityLabel("Clear upcoming tracks")
+                        }
+                    }
+                }
             }
+            .scrollContentBackground(.hidden)
+            .listStyle(.insetGrouped)
             .navigationTitle("Queue")
             .navigationBarTitleDisplayMode(.inline)
-            .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { showQueue = false } } }
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { EditButton().disabled(model.upcoming.isEmpty && queueEditing != .active) }
+                ToolbarItem(placement: .confirmationAction) { Button("Done") { showQueue = false } }
+            }
         }
         .presentationDetents([.medium, .large])
         .presentationDragIndicator(.visible)
         .presentationBackground(.regularMaterial)
         .tint(libraryAccent)
+        .environment(\.editMode, $queueEditing)
+        .onDisappear { queueEditing = .inactive }
     }
 
     private var playerArtwork: some View {

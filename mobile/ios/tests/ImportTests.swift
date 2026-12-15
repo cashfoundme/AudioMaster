@@ -104,6 +104,27 @@ struct ImportTests {
         try require(MasteringGuidance.advice(source: .nan, peak: -3, assigned: -12) == nil, "No fabricated recommendation")
         try require(MasteringGuidance.applicableValue(-14.05, step: 0.5, range: MasteringGuidance.targetRange) == -14.5, "Round recommendations toward quieter target")
         try require(MasteringGuidance.applicableValue(-25, step: 0.5, range: MasteringGuidance.targetRange) == nil, "Do not apply unattainable target")
+        struct QueueTrack: Identifiable {
+            let id: String
+            let available: Bool
+        }
+        let queue = [QueueTrack(id: "history", available: true),
+                     QueueTrack(id: "now", available: true),
+                     QueueTrack(id: "a", available: true),
+                     QueueTrack(id: "b", available: false),
+                     QueueTrack(id: "c", available: true)]
+        let upcoming = LibraryQueueOrder.upcoming(queue, current: "now")
+        try require(upcoming.map(\.id) == ["a", "b", "c"], "Up next excludes current and history")
+        let moved = LibraryQueueOrder.moving(upcoming, from: IndexSet(integer: 0), to: 3)
+        try require(moved.map(\.id) == ["b", "c", "a"], "Reorder upcoming with native move semantics")
+        let removed = LibraryQueueOrder.removing(moved, at: IndexSet(integer: 0))
+        let replaced = LibraryQueueOrder.replacingUpcoming(queue, current: "now", with: removed)
+        try require(replaced.map(\.id) == ["history", "now", "c", "a"], "Queue edits preserve current track and history")
+        try require(LibraryQueueOrder.replacingUpcoming(queue, current: "now", with: []).map(\.id) == ["history", "now"], "Clear up next keeps current audio")
+        try require(LibraryQueueOrder.adjacent(queue, current: "a", direction: 1, available: \.available)?.id == "c", "Skip unavailable tracks")
+        try require(LibraryQueueOrder.adjacent(queue, current: "c", direction: -1, available: \.available)?.id == "a", "Previous skips unavailable tracks")
+        try require(LibraryQueueOrder.adjacent(queue, current: "c", direction: 1, available: \.available) == nil, "Queue ends without looping")
+        print("Library queue tests passed: history, reordering, removal, clear and unavailable tracks.")
         print("Mastering guidance tests passed: album target parity, headroom, gain caps, safe application and missing analysis.")
         print("Studio phase and monitor tests passed.")
         print("Analysis presentation tests passed: measured waveform, scrub bounds, interpretations, completion routing.")

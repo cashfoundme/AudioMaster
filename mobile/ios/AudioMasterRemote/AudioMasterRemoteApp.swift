@@ -842,7 +842,7 @@ struct WorkspaceView: View {
         .onChange(of: tab) { _, selected in if selected == 3 { model.stopPlaying() } }
         .onChange(of: model.completedMasterJob) { _, id in
             stage = stage.afterMasterCompletion(id != nil)
-            if id != nil { tab = 0 }
+            if id != nil && tab != 3 { tab = 0 } // Do not interrupt Library playback for a completed job.
         }
         .onChange(of: scenePhase) { _, phase in
             if phase == .background { model.backgrounded() }

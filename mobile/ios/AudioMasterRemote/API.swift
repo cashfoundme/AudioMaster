@@ -257,8 +257,13 @@ struct RemoteAPI {
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         let destination = folder.appendingPathComponent(name)
-        do { try FileManager.default.moveItem(at: tmp, to: destination) }
-        catch { try? FileManager.default.removeItem(at: folder); throw error }
+        do {
+            try FileManager.default.moveItem(at: tmp, to: destination)
+            // The selected temporary audio needs to remain readable after the
+            // first device unlock for legitimate Lock Screen playback.
+            try FileManager.default.setAttributes([.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication],
+                                                  ofItemAtPath: destination.path)
+        } catch { try? FileManager.default.removeItem(at: folder); throw error }
         return destination
     }
     func download(job: String, file: String, name: String) async throws -> URL {
