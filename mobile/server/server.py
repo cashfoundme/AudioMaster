@@ -445,8 +445,9 @@ class Handler(BaseHTTPRequestHandler):
             if self.command == "GET" and len(parts) == 2:
                 return self.send_json(catalogue.snapshot())
             if self.command == "POST" and parts[2:] == ["refresh"]:
-                catalogue.wake.set()
-                return self.send_json(catalogue.snapshot())
+                return self.send_json(catalogue.request_scan())
+            if self.command == "POST" and parts[2:] == ["auto-match"]:
+                return self.send_json(catalogue.request_scan(match=True))
             if self.command == "POST" and parts[2:] == ["edit"]:
                 try:
                     data = json.loads(self.rfile.read(self.length(MAX_JSON)))

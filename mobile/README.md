@@ -79,7 +79,7 @@ cargo test -p mastering-core --locked
 The HTTP contract tests use a deterministic CLI stub; the real CLI smoke script runs the actual native, album and Matchering pipelines. The standard integration tests cover verified codec delivery separately. See `mobile/server/smoke.py`.
 
 
-### Library (iOS v0.2.6)
+### Library (iOS v0.2.7)
 
 Library is a separate native tab. To opt in, double-click `mobile/Configure-Library.command` on your Mac, select the original and mastered folders (they must be separate), then relaunch `Start-AudioMaster.command`. This selects the only audio roots exposed to the paired iPhone. Existing workspaces and mastering settings are unchanged. No website, [untitled] account, cloud API, or repeated filename exports are required.
 
@@ -92,3 +92,6 @@ Library is a separate native tab. To opt in, double-click `mobile/Configure-Libr
 
 - Import ordered release tracklists from a JSON array of objects with `title`, `kind` (album/ep/single) and `tracks` (array of titles). Unique local matches are assigned, ambiguous/missing names remain visible for review; existing manual track orders are preserved.
 - Rebuild the Mac CLI for album progress: the bridge reads opt-in structured stderr events without altering stdout JSON. Stages report completed work units, not elapsed time. Older CLI builds retain indeterminate album progress.
+
+- Auto Match All requests a complete catalogue scan (queued behind mastering); Review ambiguous matches opens a filtered list. Counts distinguish unavailable indexed files, missing duration metadata, and incomplete folder scans. Explicit same-folder format conversions with matching names and durations can share a matched master; other competing recordings stay in review. Manual corrections persist.
+- Now Playing uses embedded artwork where supported, otherwise a static vinyl illustration. Waveform and slider scrubbing pause audio until the gesture ends, then restore the previous playback state. Track actions use one opaque sheet to avoid transient overlapping menus.

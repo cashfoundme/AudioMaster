@@ -239,6 +239,7 @@ struct RemoteAPI {
     func archiveMasters(_ job: String) async throws -> [String: Int] { try await json("v1/jobs/\(job)/archive", method: "POST") }
     func library() async throws -> LibrarySnapshot { try await json("v1/library") }
     func refreshLibrary() async throws -> LibrarySnapshot { try await json("v1/library/refresh", method: "POST") }
+    func autoMatchLibrary() async throws -> LibrarySnapshot { try await json("v1/library/auto-match", method: "POST") }
     func editLibrary(_ edit: LibraryEdit) async throws -> LibrarySnapshot {
         try await json("v1/library/edit", method: "POST", body: JSONEncoder().encode(edit))
     }

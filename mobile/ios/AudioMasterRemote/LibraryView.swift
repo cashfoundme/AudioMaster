@@ -20,13 +20,14 @@ struct LibraryTrack: Codable, Identifiable, Hashable {
     let master_name: String?
     let measurement: [String: Double]?
     let candidate_ids: [String]?
+    let unavailable_reason: String?
     let notes: String?
     var isOriginal: Bool { kind == "original" }
     var statusLabel: String {
         switch status {
         case "mastered": return "Matched master"
-        case "unmastered": return "Unmastered"
-        case "review": return "Review match"
+        case "unmastered": return "No master matched"
+        case "review": return "Needs match review"
         case "unassigned": return "Unassigned master"
         case "counterpart": return "Matched master file"
         default: return "Unavailable"
@@ -48,6 +49,9 @@ struct LibraryRelease: Codable, Identifiable, Hashable {
 struct LibrarySnapshot: Codable {
     let enabled: Bool
     let scanning: Bool
+    let matching: Bool?
+    let match_run: Int?
+    let root_status: [String: String]?
     let notice: String
     let scanned_at: Double?
     let revision: Int
@@ -81,6 +85,18 @@ private let librarySurface = Color(red: 0.075, green: 0.10, blue: 0.17)
 private let libraryBackground = Color(red: 0.025, green: 0.04, blue: 0.08)
 
 @MainActor
+private final class LibraryPlaybackProgress: ObservableObject {
+    @Published var position = 0.0
+}
+
+private struct TrackActionTarget: Identifiable {
+    let track: LibraryTrack
+    let queue: [LibraryTrack]
+    let release: LibraryRelease?
+    var id: String { track.id }
+}
+
+@MainActor
 private final class LibraryModel: ObservableObject {
     @Published var snapshot: LibrarySnapshot?
     @Published var online = false
@@ -90,8 +106,17 @@ private final class LibraryModel: ObservableObject {
     @Published var currentMaster = false
     @Published var playing = false
     @Published var loading = false
-    @Published var position = 0.0
+    let progress = LibraryPlaybackProgress()
+    var position: Double {
+        get { progress.position }
+        set { if abs(progress.position - newValue) > 0.001 { progress.position = newValue } }
+    }
     @Published var length = 0.0
+    @Published var embeddedArtwork: UIImage?
+    @Published var autoMatching = false
+    private var artworkTask: Task<Void, Never>?
+    private var scrubbing = false
+    private var resumeAfterScrub = false
     @Published var waveform: WaveformEnvelope?
     private var waveformTask: Task<Void, Never>?
     var player: AVAudioPlayer?
@@ -123,13 +148,18 @@ private final class LibraryModel: ObservableObject {
         generation = UUID()
         online = false
         editing = false
+        autoMatching = false
         key = next
         snapshot = cacheURL.flatMap { try? Data(contentsOf: $0) }.flatMap { try? JSONDecoder().decode(LibrarySnapshot.self, from: $0) }
     }
 
     func apply(_ value: LibrarySnapshot) {
         // A slower refresh must not overwrite a newer release edit.
-        if let previous = snapshot, value.enabled, previous.enabled, value.revision < previous.revision { return }
+        if let previous = snapshot, value.enabled, previous.enabled {
+            if value.revision < previous.revision { return }
+            if value.revision == previous.revision,
+               (value.scanned_at ?? 0) < (previous.scanned_at ?? 0) { return }
+        }
         snapshot = value
         if let url = cacheURL, let data = try? JSONEncoder().encode(value) {
             try? data.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
@@ -169,10 +199,38 @@ private final class LibraryModel: ObservableObject {
         }
     }
 
+    func autoMatch(_ api: RemoteAPI) async {
+        guard online, !autoMatching else { return }
+        let expected = generation
+        autoMatching = true
+        defer { if expected == generation { autoMatching = false } }
+        do {
+            var value = try await api.autoMatchLibrary()
+            guard expected == generation else { return }
+            apply(value)
+            // The Mac queues work behind active mastering, and publishes progress.
+            // Continue regular background polling if the scan takes over two minutes.
+            for _ in 0..<120 {
+                if value.matching != true { return }
+                try await Task.sleep(for: .seconds(1))
+                value = try await api.library()
+                guard expected == generation else { return }
+                apply(value)
+                if value.matching != true { return }
+            }
+        } catch is CancellationError {
+        } catch {
+            guard expected == generation else { return }
+            self.error = "Auto match could not start. Check that the Mac server is updated. " + error.localizedDescription
+        }
+    }
+
     func play(_ track: LibraryTrack, master: Bool, api: RemoteAPI, queue tracks: [LibraryTrack]? = nil, resume: Double = 0) {
         if let tracks { queue = tracks }
         playbackTask?.cancel()
         waveformTask?.cancel(); waveform = nil
+        artworkTask?.cancel(); embeddedArtwork = nil
+        scrubbing = false; resumeAfterScrub = false
         let request = UUID()
         playbackID = request
         player?.stop()
@@ -205,6 +263,21 @@ private final class LibraryModel: ObservableObject {
                 position = next.currentTime
                 playing = next.play()
                 loading = false
+                artworkTask = Task {
+                    let asset = AVURLAsset(url: url)
+                    guard let metadata = try? await asset.load(.commonMetadata),
+                          let item = AVMetadataItem.metadataItems(from: metadata, filteredByIdentifier: .commonIdentifierArtwork).first,
+                          let data = try? await item.load(.dataValue),
+                          data.count <= 20 * 1024 * 1024,
+                          !Task.isCancelled, playbackID == request else { return }
+                    guard let source = CGImageSourceCreateWithData(data as CFData, nil),
+                          let image = CGImageSourceCreateThumbnailAtIndex(source, 0, [
+                            kCGImageSourceCreateThumbnailFromImageAlways: true,
+                            kCGImageSourceCreateThumbnailWithTransform: true,
+                            kCGImageSourceThumbnailMaxPixelSize: 640
+                          ] as CFDictionary) else { return }
+                    embeddedArtwork = UIImage(cgImage: image)
+                }
                 waveformTask = Task {
                     let reader = Task.detached(priority: .utility) { try WaveformEnvelope.read(url, count: 120) }
                     let envelope = await withTaskCancellationHandler(operation: { try? await reader.value }, onCancel: { reader.cancel() })
@@ -228,6 +301,8 @@ private final class LibraryModel: ObservableObject {
         playbackID = UUID()
         playbackTask?.cancel()
         waveformTask?.cancel(); waveform = nil
+        artworkTask?.cancel(); embeddedArtwork = nil
+        scrubbing = false; resumeAfterScrub = false
         player?.stop()
         player = nil
         cleanupAudio()
@@ -239,19 +314,42 @@ private final class LibraryModel: ObservableObject {
         queue = []
     }
     func toggle() {
-        guard let player else { return }
+        guard let player, !scrubbing else { return }
         if player.isPlaying { player.pause(); playing = false }
         else { if player.currentTime >= player.duration - 0.05 { player.currentTime = 0 }; playing = player.play() }
     }
-    func seek(_ value: Double) {
-        player?.currentTime = value
-        position = value
+    func beginScrub() {
+        guard let player, !scrubbing else { return }
+        resumeAfterScrub = player.isPlaying
+        scrubbing = true
+        player.pause()
     }
-    func tick(api: RemoteAPI?) {
+
+    func previewScrub(_ value: Double) {
+        guard value.isFinite, player != nil else { return }
+        if !scrubbing { beginScrub() }
+        position = min(max(0, value), length)
+    }
+
+    func endScrub() {
+        guard scrubbing else { return }
+        scrubbing = false
+        let resume = resumeAfterScrub
+        resumeAfterScrub = false
         guard let player else { return }
+        player.currentTime = min(position, player.duration)
+        if resume && player.currentTime < player.duration { playing = player.play() }
+        else { playing = false }
+    }
+
+    func tick(api: RemoteAPI?) {
+        guard let player, !scrubbing else { return }
         position = player.currentTime
-        let finished = playing && !player.isPlaying
-        playing = player.isPlaying
+        let isPlaying = player.isPlaying
+        let finished = playing && !isPlaying
+        // Only publish real playback-state transitions, not four identical
+        // values per second. Playhead updates belong solely to the timeline.
+        if playing != isPlaying { playing = isPlaying }
         if finished, repeatOne { player.currentTime = 0; playing = player.play() }
         else if finished, let api { step(1, api: api) }
     }
@@ -275,6 +373,8 @@ struct LibraryView: View {
     @State private var title = ""
     @State private var addTo: LibraryRelease?
     @State private var matchTrack: LibraryTrack?
+    @State private var trackActions: TrackActionTarget?
+    @State private var pendingTrackAction: (() -> Void)?
     @State private var expandedPlayer = false
     @State private var downloadInProgress = false
     @State private var importTask: Task<Void, Never>?
@@ -300,6 +400,11 @@ struct LibraryView: View {
     private var releases: [LibraryRelease] { model.snapshot?.releases ?? [] }
     private var originals: [LibraryTrack] { tracks.filter(\.isOriginal) }
     private var masteredCount: Int { originals.filter { $0.status == "mastered" }.count }
+    private var matching: Bool { model.autoMatching || model.snapshot?.matching == true }
+    private var reviewCount: Int { originals.filter { $0.status == "review" }.count }
+    private var inventoryComplete: Bool {
+        model.snapshot?.root_status?["original"] == "complete" && model.snapshot?.root_status?["mastered"] == "complete"
+    }
 
     var body: some View {
         NavigationStack(path: $path) {
@@ -337,7 +442,7 @@ struct LibraryView: View {
             guard active, let api else { return }
             while !Task.isCancelled {
                 await model.fetch(api)
-                let waiting = model.snapshot?.enabled == true && (model.snapshot?.scanning == true || model.snapshot?.scanned_at == nil)
+                let waiting = model.snapshot?.enabled == true && (model.snapshot?.scanning == true || model.snapshot?.matching == true || model.snapshot?.scanned_at == nil)
                 try? await Task.sleep(for: .seconds(waiting ? 3 : 30))
             }
         }
@@ -357,6 +462,16 @@ struct LibraryView: View {
             }
         }
         .sheet(item: $matchTrack) { track in matchPicker(track).onDisappear { matchSearch = "" } }
+        .sheet(item: $trackActions, onDismiss: {
+            let action = pendingTrackAction
+            pendingTrackAction = nil
+            action?()
+        }) { target in
+            trackActionSheet(target)
+                .presentationDetents([.medium, .large])
+                .presentationDragIndicator(.visible)
+                .presentationBackground(libraryBackground)
+        }
         .sheet(item: $detailTrack) { track in trackDetails(track) }
         .sheet(item: $assignTrack) { track in
             NavigationStack {
@@ -440,7 +555,8 @@ struct LibraryView: View {
                 syncStatus
                 if model.snapshot?.enabled == true {
                     summary
-                    NavigationLink(value: "tracks") {
+                    autoMatchControls
+                    Button { filter = "all"; query = ""; path.append("tracks") } label: {
                         HStack {
                             Label("All tracks", systemImage: "music.note.list").font(.headline)
                             Spacer()
@@ -482,11 +598,54 @@ struct LibraryView: View {
             HStack {
                 countTile("Originals", originals.count, color: .primary)
                 countTile("Matched", masteredCount, color: .green)
-                countTile("Unmastered", originals.filter { $0.status == "unmastered" }.count, color: .orange)
+                countTile("No match", originals.filter { $0.status == "unmastered" }.count, color: .orange)
             }
             ProgressView(value: Double(masteredCount), total: Double(max(1, originals.count))).tint(libraryAccent)
-            Text("\(originals.filter { $0.status == "review" }.count) to review · \(originals.filter { !$0.available }.count) unavailable").font(.caption).foregroundStyle(.secondary)
+            Text("\(reviewCount) need review · \(tracks.filter { $0.status == "unassigned" }.count) unassigned masters")
+                .font(.subheadline).foregroundStyle(.secondary)
+            if inventoryComplete {
+                Text("\(tracks.filter { !$0.available }.count) unavailable indexed files · \(tracks.filter { $0.available && $0.duration == nil }.count) without duration metadata")
+                    .font(.subheadline).foregroundStyle(.secondary)
+            } else {
+                Label("Availability not fully verified", systemImage: "exclamationmark.triangle")
+                    .font(.subheadline).foregroundStyle(.orange)
+                Text("Both Mac folders must finish indexing. Counts reflect indexed files only.").font(.subheadline).foregroundStyle(.secondary)
+            }
+            if !model.online { Text("Last synced counts; reconnect to verify.").font(.subheadline).foregroundStyle(.secondary) }
         }.padding(16).background(librarySurface, in: RoundedRectangle(cornerRadius: 22))
+    }
+
+    private var autoMatchControls: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Button {
+                guard let api else { return }
+                Task { await model.autoMatch(api) }
+            } label: {
+                HStack {
+                    if matching { ProgressView().tint(libraryBackground) }
+                    else { Image(systemName: "link.badge.plus") }
+                    Text(matching ? "Auto matching…" : "Auto Match All").fontWeight(.semibold)
+                    Spacer()
+                }.padding(.vertical, 5)
+            }.buttonStyle(.borderedProminent).tint(libraryAccent)
+                .foregroundStyle(libraryBackground).disabled(!model.online || matching)
+            if matching { Text("Rescanning the Mac folders and ranking matches. If mastering is running, this waits for the Mac.").font(.subheadline).foregroundStyle(.secondary) }
+            else if (model.snapshot?.match_run ?? 0) > 0 {
+                Text("Last auto-match: \(masteredCount) matched · \(reviewCount) to review" + (inventoryComplete ? "" : " · scan incomplete")).font(.subheadline).foregroundStyle(.secondary)
+            }
+            Button {
+                query = ""; filter = "review"
+                if path.last != "tracks" { path.append("tracks") }
+            } label: {
+                HStack {
+                    Label("Review ambiguous matches", systemImage: "questionmark.circle")
+                    Spacer()
+                    Text("\(reviewCount)").monospacedDigit()
+                    Image(systemName: "chevron.right")
+                }.foregroundStyle(.primary).padding(12)
+                    .background(librarySurface, in: RoundedRectangle(cornerRadius: 14))
+            }.buttonStyle(.plain)
+        }
     }
 
     private func countTile(_ name: String, _ count: Int, color: Color) -> some View {
@@ -645,14 +804,18 @@ struct LibraryView: View {
 
     private var catalogue: some View {
         List {
+            Section { autoMatchControls }.listRowBackground(librarySurface)
             Picker("Mastering status", selection: $filter) {
                 Text("All tracks").tag("all")
                 Text("Matched masters").tag("mastered")
-                Text("Unmastered").tag("unmastered")
-                Text("Review match").tag("review")
+                Text("No match found").tag("unmastered")
+                Text("Needs review").tag("review")
                 Text("Unassigned masters").tag("unassigned")
                 Text("Unavailable").tag("unavailable")
             }.pickerStyle(.menu)
+            if filter == "review" && filtered.isEmpty {
+                Text("No ambiguous matches in the current results. Run Auto Match All to rescan.").foregroundStyle(.secondary)
+            }
             ForEach(filtered) { track in trackRow(track, number: nil, queue: filtered.filter(\.available)) }
         }.searchable(text: $query, prompt: "Search titles, artists or folders")
             .navigationTitle("All tracks").scrollContentBackground(.hidden).background(libraryBackground)
@@ -669,19 +832,23 @@ struct LibraryView: View {
                 Button { editTrack(track, notes: false) } label: {
                     Text(track.title).font(.body.weight(.medium)).foregroundStyle(.primary).lineLimit(2)
                 }.buttonStyle(.plain).disabled(!canEdit)
-                Button { play(track, master: false, queue: queue) } label: {
+                Button {
+                    if track.isOriginal && track.status == "review" { matchTrack = track }
+                    else { play(track, master: false, queue: queue) }
+                } label: {
                     VStack(alignment: .leading, spacing: 5) {
                     HStack {
                         Circle().fill(statusColor(track.status)).frame(width: 7, height: 7)
                         Text(track.statusLabel).foregroundStyle(statusColor(track.status))
                         if let duration = track.duration { Text(durationText(duration)).foregroundStyle(.secondary) }
                     }.font(.caption)
+                    if let reason = track.unavailable_reason { Text(reason).font(.caption).foregroundStyle(.secondary) }
                     if !track.artist.isEmpty { Text(track.artist).font(.caption).foregroundStyle(.secondary) }
                     if let lufs = track.measurement?["lufs"] {
                         Text(String(format: "Delivered %.1f LUFS", lufs)).font(.caption).foregroundStyle(libraryAccent)
                     }
                     }
-                }.buttonStyle(.plain).disabled(!model.online || !track.available)
+                }.buttonStyle(.plain).disabled(!model.online || !track.available || (track.status == "review" && !canEdit))
             }.frame(maxWidth: .infinity, alignment: .leading)
             Button {
                 if model.current?.id == track.id && model.player != nil { model.toggle() }
@@ -690,32 +857,65 @@ struct LibraryView: View {
                 Image(systemName: model.current?.id == track.id && model.playing ? "pause.circle.fill" : "play.circle")
                     .font(.title2).frame(minWidth: 38, minHeight: 44)
             }.buttonStyle(.plain).foregroundStyle(libraryAccent).disabled(!model.online || !track.available)
-            Menu {
-                Button("Play " + (track.isOriginal ? "original" : "audio"), systemImage: "play") { play(track, master: false, queue: queue) }.disabled(!model.online || !track.available)
-                if track.master_id != nil { Button("Play matched master", systemImage: "waveform") { play(track, master: true, queue: queue) }.disabled(!model.online) }
-                Button("Rename track", systemImage: "pencil") { editTrack(track, notes: false) }.disabled(!canEdit)
-                Button("Notes", systemImage: "note.text") { editTrack(track, notes: true) }.disabled(!canEdit)
-                Button("Track information", systemImage: "info.circle") { detailTrack = track }
-                Button("Play next", systemImage: "text.line.first.and.arrowtriangle.forward") { model.enqueue(track, next: true) }.disabled(model.current == nil || !track.available)
-                Button("Add to queue", systemImage: "list.bullet") { model.enqueue(track, next: false) }.disabled(model.current == nil || !track.available)
-                Button("Add to release", systemImage: "folder.badge.plus") { assignTrack = track }.disabled(!canEdit)
-                Button("Export audio", systemImage: "square.and.arrow.up") { exportTrack(track) }.disabled(!model.online || !track.available || downloadInProgress)
-                if track.master_id != nil { Button("Export matched master", systemImage: "square.and.arrow.up") { exportTrack(track, master: true) }.disabled(!model.online || downloadInProgress) }
-                if let release {
-                    Button(role: .destructive) { changeOrder(release, ids: release.track_ids.filter { $0 != track.id }) } label: { Label("Remove from release", systemImage: "minus.circle") }.disabled(!canEdit)
-                }
-                if track.isOriginal { Button("Review / correct match", systemImage: "link") { matchTrack = track }.disabled(!canEdit) }
-                Button("Open in Workspace", systemImage: "waveform.badge.plus") { importTrack(track) }
-                    .disabled(!model.online || !track.available || workspace.locked || downloadInProgress)
-            } label: { Image(systemName: "ellipsis.circle").font(.title3).frame(minWidth: 44, minHeight: 44) }
+            Button {
+                trackActions = TrackActionTarget(track: track, queue: queue, release: release)
+            } label: {
+                Image(systemName: "ellipsis.circle").font(.title3).frame(minWidth: 44, minHeight: 44)
+            }.buttonStyle(.plain).foregroundStyle(libraryAccent)
                 .accessibilityLabel("Actions for " + track.title)
         }.listRowBackground(librarySurface)
+    }
+
+    private func afterTrackActions(_ action: @escaping () -> Void) {
+        pendingTrackAction = action
+        trackActions = nil
+    }
+
+    private func trackActionSheet(_ target: TrackActionTarget) -> some View {
+        let track = target.track
+        return NavigationStack {
+            List {
+                Section {
+                    Text(track.title).font(.headline)
+                    Text(track.statusLabel).foregroundStyle(statusColor(track.status))
+                }
+                Section("Playback") {
+                    Button("Play " + (track.isOriginal ? "original" : "audio"), systemImage: "play") {
+                        afterTrackActions { play(track, master: false, queue: target.queue) }
+                    }.disabled(!model.online || !track.available)
+                    if track.master_id != nil {
+                        Button("Play matched master", systemImage: "waveform") { afterTrackActions { play(track, master: true, queue: target.queue) } }.disabled(!model.online)
+                    }
+                    Button("Play next", systemImage: "text.line.first.and.arrowtriangle.forward") { afterTrackActions { model.enqueue(track, next: true) } }.disabled(model.current == nil || !track.available)
+                    Button("Add to queue", systemImage: "list.bullet") { afterTrackActions { model.enqueue(track, next: false) } }.disabled(model.current == nil || !track.available)
+                }
+                Section("Track") {
+                    Button("Rename track", systemImage: "pencil") { afterTrackActions { editTrack(track, notes: false) } }.disabled(!canEdit)
+                    Button("Notes", systemImage: "note.text") { afterTrackActions { editTrack(track, notes: true) } }.disabled(!canEdit)
+                    Button("Track information", systemImage: "info.circle") { afterTrackActions { detailTrack = track } }
+                    Button("Add to release", systemImage: "folder.badge.plus") { afterTrackActions { assignTrack = track } }.disabled(!canEdit)
+                    if track.isOriginal { Button("Review / correct match", systemImage: "link") { afterTrackActions { matchTrack = track } }.disabled(!canEdit) }
+                    Button("Open in Workspace", systemImage: "waveform.badge.plus") { afterTrackActions { importTrack(track) } }.disabled(!model.online || !track.available || workspace.locked || downloadInProgress)
+                    Button("Export audio", systemImage: "square.and.arrow.up") { afterTrackActions { exportTrack(track) } }.disabled(!model.online || !track.available || downloadInProgress)
+                    if track.master_id != nil { Button("Export matched master", systemImage: "square.and.arrow.up") { afterTrackActions { exportTrack(track, master: true) } }.disabled(!model.online || downloadInProgress) }
+                    if let release = target.release {
+                        Button(role: .destructive) { afterTrackActions { changeOrder(release, ids: release.track_ids.filter { $0 != track.id }) } } label: { Label("Remove from release", systemImage: "minus.circle") }.disabled(!canEdit)
+                    }
+                }
+            }.scrollContentBackground(.hidden).background(libraryBackground)
+                .navigationTitle("Track actions").navigationBarTitleDisplayMode(.inline)
+                .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { trackActions = nil } } }
+        }
     }
 
     private func matchPicker(_ track: LibraryTrack) -> some View {
         NavigationStack {
             List {
-                Text("Choose the corresponding mastered recording. Listen first if you're unsure; alternate versions can share a title.").font(.subheadline).foregroundStyle(.secondary)
+                Text("Suggested candidates come first. Review competing recordings or search all available masters.").font(.subheadline).foregroundStyle(.secondary)
+                Button("Auto Match All", systemImage: "link.badge.plus") {
+                    matchTrack = nil
+                    if let api { Task { await model.autoMatch(api) } }
+                }.disabled(!model.online || matching)
                 if track.master_id != nil { Text("Current: " + (track.master_name ?? "Matched master")) }
                 let candidates = track.candidate_ids ?? []
                 let matches = tracks.filter { $0.kind == "mastered" && $0.available &&
@@ -731,7 +931,9 @@ struct LibraryView: View {
                         }
                     }.disabled(!canEdit)
                 }
-                Button("Use automatic matching") { setMatch(track: track, master: nil) }.disabled(!canEdit)
+                if track.master_id != nil {
+                    Button("Clear manual override / recalculate") { setMatch(track: track, master: nil) }.disabled(!canEdit)
+                }
             }.searchable(text: $matchSearch, prompt: "Find a mastered file").navigationTitle("Correct match")
                 .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Done") { matchTrack = nil } } }
         }
@@ -870,7 +1072,7 @@ struct LibraryView: View {
         HStack(spacing: 12) {
             Button { expandedPlayer = true } label: {
                 HStack(spacing: 12) {
-                    artwork(releases.first { $0.track_ids.contains(model.current?.id ?? "") && $0.cover != nil }).frame(width: 44, height: 44)
+                    playerArtwork.frame(width: 44, height: 44)
                     VStack(alignment: .leading, spacing: 4) {
                         Text(model.current?.title ?? "").font(.subheadline.weight(.semibold)).lineLimit(1)
                         Text(model.loading ? "Downloading audio…" : model.currentMaster ? "Matched master" : "Source audio").font(.caption).foregroundStyle(.secondary)
@@ -895,31 +1097,15 @@ struct LibraryView: View {
                 Button { showQueue.toggle() } label: { Image(systemName: "list.bullet").font(.title3).frame(width: 44, height: 44) }.accessibilityLabel("Playback queue")
             }
 
-            ZStack {
-                Circle().fill(.black)
-                ForEach(0..<8) { i in Circle().stroke(.white.opacity(0.12), lineWidth: 1).padding(CGFloat(i) * 10 + 12) }
-                let release = releases.first { $0.track_ids.contains(model.current?.id ?? "") && $0.cover != nil }
-                artwork(release).frame(width: 116, height: 116).clipShape(Circle())
-                Circle().fill(.black).frame(width: 8, height: 8)
-            }.frame(width: 260, height: 260)
-                .rotationEffect(.degrees(model.position * 200))
+            playerArtwork
+                .frame(maxWidth: 300)
+                .aspectRatio(1, contentMode: .fit)
                 .accessibilityHidden(true)
             VStack(spacing: 5) {
                 Text(model.current?.title ?? "").font(.title2.bold()).multilineTextAlignment(.center)
                 Text(model.current?.artist.isEmpty == false ? model.current?.artist ?? "" : model.currentMaster ? "Matched master" : "Original recording").font(.body).foregroundStyle(.secondary)
             }
-            if model.waveform != nil {
-                GeometryReader { geometry in
-                    playbackWaveform
-                        .contentShape(Rectangle())
-                        .gesture(DragGesture(minimumDistance: 0).onChanged { value in
-                            model.seek(Double(min(1, max(0, value.location.x / max(1, geometry.size.width)))) * model.length)
-                        })
-                }.frame(height: 52).accessibilityHidden(true)
-            }
-            Slider(value: Binding(get: { min(model.position, max(0.01, model.length)) }, set: { model.seek($0) }), in: 0...max(0.01, model.length))
-                .disabled(model.player == nil).accessibilityLabel("Playback position")
-            HStack { Text(durationText(model.position)); Spacer(); Text(durationText(model.length)) }.font(.caption.monospacedDigit())
+            LibraryPlaybackTimeline(model: model, progress: model.progress)
             HStack(spacing: 35) {
                 Button { if let api { model.step(-1, api: api) } } label: { Image(systemName: "backward.end.fill").font(.title2) }.accessibilityLabel("Previous")
                 Button { model.toggle() } label: { Image(systemName: model.playing ? "pause.circle.fill" : "play.circle.fill").font(.system(size: 60)) }.accessibilityLabel(model.playing ? "Pause" : "Play").disabled(model.player == nil)
@@ -955,13 +1141,89 @@ struct LibraryView: View {
             }
             if model.loading { ProgressView("Downloading…") }
         }.padding(24).frame(maxWidth: .infinity)
-        }.background(libraryBackground)
+        }.background(libraryBackground).onDisappear { model.endScrub() }
+    }
+
+    private var playerArtwork: some View {
+        ZStack {
+            if let image = model.embeddedArtwork {
+                GeometryReader { geometry in
+                    Image(uiImage: image).resizable().scaledToFill()
+                        .frame(width: geometry.size.width, height: geometry.size.height).clipped()
+                }.clipShape(RoundedRectangle(cornerRadius: 12))
+            } else {
+                GeometryReader { geometry in
+                    let side = min(geometry.size.width, geometry.size.height)
+                    ZStack {
+                        Circle().fill(Color(white: 0.055))
+                        ForEach(0..<12) { i in
+                            Circle().strokeBorder(.white.opacity(i % 3 == 0 ? 0.12 : 0.05), lineWidth: 0.7)
+                                .padding(side * (0.04 + CGFloat(i) * 0.023))
+                        }
+                        Circle().fill(libraryAccent.gradient).frame(width: side * 0.32, height: side * 0.32)
+                        Circle().strokeBorder(.black.opacity(0.35), lineWidth: 1).frame(width: side * 0.26, height: side * 0.26)
+                        Circle().fill(.black).frame(width: side * 0.035, height: side * 0.035)
+                    }.frame(width: side, height: side)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                }
+            }
+        }.aspectRatio(1, contentMode: .fit)
+    }
+
+    private func durationText(_ value: Double) -> String {
+        let seconds = Int(max(0, min(value.isFinite ? value : 0, 864000)))
+        return String(format: "%d:%02d", seconds / 60, seconds % 60)
+    }
+}
+
+private struct LibraryPlaybackTimeline: View {
+    @ObservedObject var model: LibraryModel
+    @ObservedObject var progress: LibraryPlaybackProgress
+    @State private var sliderDrag = false
+    @State private var accessibilitySeekTask: Task<Void, Never>?
+    @GestureState private var waveformDrag = false
+
+    var body: some View {
+        VStack(spacing: 8) {
+            if model.waveform != nil {
+                GeometryReader { geometry in
+                    playbackWaveform.contentShape(Rectangle())
+                        .gesture(DragGesture(minimumDistance: 0)
+                            .updating($waveformDrag) { _, active, _ in active = true }
+                            .onChanged { value in
+                                model.previewScrub(Double(min(1, max(0, value.location.x / max(1, geometry.size.width)))) * model.length)
+                            }
+                            .onEnded { value in
+                                model.previewScrub(Double(min(1, max(0, value.location.x / max(1, geometry.size.width)))) * model.length)
+                                model.endScrub()
+                            })
+                }.frame(height: 52).accessibilityHidden(true)
+            }
+            Slider(value: Binding(get: { min(progress.position, max(0.01, model.length)) }, set: { value in
+                model.previewScrub(value)
+                if !sliderDrag {
+                    // An accessibility adjustment may not produce an editing event;
+                    // coalesce it instead of playing each intermediate slider value.
+                    accessibilitySeekTask?.cancel()
+                    accessibilitySeekTask = Task {
+                        try? await Task.sleep(for: .milliseconds(180))
+                        if !Task.isCancelled && !sliderDrag { model.endScrub() }
+                    }
+                }
+            }), in: 0...max(0.01, model.length), onEditingChanged: { editing in
+                accessibilitySeekTask?.cancel()
+                sliderDrag = editing
+                if editing { model.beginScrub() } else { model.endScrub() }
+            }).disabled(model.player == nil).accessibilityLabel("Playback position")
+            HStack { Text(durationText(progress.position)); Spacer(); Text(durationText(model.length)) }.font(.caption.monospacedDigit())
+        }.onChange(of: waveformDrag) { _, active in if !active { model.endScrub() } }
+            .onDisappear { accessibilitySeekTask?.cancel(); model.endScrub() }
     }
 
     private var playbackWaveform: some View {
         Canvas { context, size in
             guard let wave = model.waveform, !wave.bins.isEmpty else { return }
-            let fraction = model.length > 0 ? model.position / model.length : 0
+            let fraction = model.length > 0 ? progress.position / model.length : 0
             let width = size.width / CGFloat(wave.bins.count)
             for (i, bin) in wave.bins.enumerated() {
                 let height = max(2, CGFloat(min(1, bin.peak)) * size.height)

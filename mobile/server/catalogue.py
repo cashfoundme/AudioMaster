@@ -42,56 +42,95 @@ def atomic_json(path, value):
         Path(temp).unlink(missing_ok=True)
 
 
-def title_forms(value, artist=""):
-    """Retain alternate mix/version qualifiers; strip only known packaging noise."""
+def packaging_stem(value):
+    """Remove only file packaging/conversion markers, preserving recording names."""
     stem = unicodedata.normalize("NFKC", str(value)).casefold().strip()
     stem = re.sub(r"\.(?:wav|flac|mp3|m4a|aac|aiff?|ogg|opus|alac|wma)$", "", stem)
-    stem = re.sub(r"(?:[\s_-]+(?:mastered|from[\s_-]+(?:m4a|mp3|wav|flac|aac|aiff?|ogg|opus)|converted))+$", "", stem)
+    stem = stem.replace("_", " ")
+    stem = re.sub(r"(?:[\s-]+(?:mastered|from[\s-]+(?:m4a|mp3|wav|flac|aac|aiff?|ogg|opus|alac)|converted))+$", "", stem)
+    return re.sub(r"\s+", " ", stem).strip()
+
+
+def compact(value):
+    return "".join(c for c in value if c.isalnum())
+
+
+def title_forms(value, artist=""):
+    """Match underscore/dash-separated downloads, titles and producer credits."""
+    stem = packaging_stem(value)
     stem = re.sub(r"\s*[([]\s*prod(?:uced by|\.?\s+by|\.?)\s+[^)\]]+[)\]]", "", stem)
     stem = re.sub(r"\s+prod\.?\s+.+$", "", stem)
     parts = re.split(r"\s+[–—-]\s+", stem)
-    # Channel/uploader and artist prefixes are common in downloaded files.
     variants = [stem]
     if len(parts) >= 3:
         variants.append(" - ".join(parts[2:]))
     if len(parts) >= 2:
         variants.append(" - ".join(parts[1:]))
-        if artist and parts[0].strip() == artist.casefold().strip():
-            variants.append(" - ".join(parts[1:]))
-    return {''.join(c for c in x if c.isalnum()) for x in variants if any(c.isalnum() for c in x)}
+    return {compact(x) for x in variants if compact(x)}
 
 
 def normalized(relative):
-    return max(title_forms(Path(relative).name), key=len, default="")
+    return compact(packaging_stem(Path(relative).name))
 
 
 def forms(record):
-    return title_forms(record["name"], record.get("artist", "")) | title_forms(record.get("title", ""), record.get("artist", ""))
+    name_forms = title_forms(record["name"], record.get("artist", ""))
+    title = record.get("title", "")
+    # Numeric track-number tags such as "1" are not reliable song titles.
+    return name_forms | (title_forms(title, record.get("artist", "")) if not compact(title).isdigit() else set())
+
+
+VERSION_PATTERN = r"\b(?:v\s*\d+|version\s*\d+|remix|demo|snippet|extended|edit|live|acoustic|instrumental|clean|explicit|sped up|slowed)\b"
 
 
 def version_markers(record):
-    value = unicodedata.normalize("NFKC", record["name"]).casefold()
-    return set(re.findall(r"\b(?:v\s*\d+|version\s*\d+|remix|demo|snippet|live|acoustic|instrumental|clean|explicit|sped up|slowed)\b", value.replace("_", " ")))
+    # The name + metadata may contain the version even if a producer suffix was stripped.
+    return {re.sub(r"\s+", "", m) for value in (record["name"], record.get("title", ""))
+            for m in re.findall(VERSION_PATTERN, packaging_stem(value))}
+
+
+def broad_forms(record):
+    # A differently labelled version can be reviewed, but not silently paired.
+    return forms(record) | title_forms(re.sub(VERSION_PATTERN, "", packaging_stem(record["name"])))
 
 
 def compare(a, b, af, bf):
-    if version_markers(a) != version_markers(b):
-        return (0.85, False) if af & bf else (0.0, False)
     da, db = a.get("duration"), b.get("duration")
     duration_known = da is not None and db is not None
-    close = duration_known and abs(da - db) <= max(1.0, da * .01)
+    close = duration_known and abs(da - db) <= max(1.5, da * .015)
     exact = af & bf
+    same_raw = normalized(a["name"]) == normalized(b["name"])
+    if version_markers(a) != version_markers(b):
+        return (0.85, False) if exact or broad_forms(a) & broad_forms(b) else (0.0, False)
     if duration_known and not close:
         return (0.85, False) if exact else (0.0, False)
     if exact:
-        return (0.99 if len(max(exact, key=len)) >= 3 or normalized(a["name"]) == normalized(b["name"]) else 0.90), close
-    # Fuzzy typo matching requires measured duration and nontrivial titles.
+        # A full packaging name is stronger than an identical tag or stripped title.
+        return (1.0 if same_raw else .97 if len(max(exact, key=len)) >= 4 else .89), close
     if not close:
         return 0.0, False
     similarity = max((SequenceMatcher(None, x, y, autojunk=False).ratio()
                       for x in af for y in bf if min(len(x), len(y)) >= 6
                       and abs(len(x)-len(y)) <= max(len(x),len(y)) * .3), default=0.0)
-    return (similarity if similarity >= .82 else 0), close
+    return (similarity * .96 if similarity >= .82 else 0), close
+
+
+def conversion_equivalent(a, b):
+    """Explicit conversion variants, not arbitrary duplicate titles or recordings."""
+    if not a.get("available") or not b.get("available") or version_markers(a) != version_markers(b):
+        return False
+    da, db = a.get("duration"), b.get("duration")
+    if da is None or db is None or abs(da-db) > max(.5, da*.005):
+        return False
+    if normalized(a["name"]) != normalized(b["name"]) or Path(a["relative"]).parent != Path(b["relative"]).parent:
+        return False
+    def conversion(record):
+        return re.search(r"[_ -]from[_ -](m4a|mp3|flac|wav|aac|aiff?|ogg|opus|alac)(?:\.[^.]+)?$", record["name"], re.I)
+    for converted, source in ((a,b),(b,a)):
+        marker = conversion(converted)
+        if marker and Path(source["name"]).suffix.casefold() == "." + marker.group(1).casefold():
+            return True
+    return False
 
 
 def identity(kind, info, relative):
@@ -148,11 +187,17 @@ class Catalogue:
         self.stop = threading.Event()
         self.scanning = False
         self.notice = ""
+        self.scan_requested = 0
+        self.scan_completed = 0
+        self.match_requested = 0
+        self.match_completed = 0
+        self.cached_match_rows = None
         self.state = dict(revision=0, scanned_at=None, files={}, releases=[], matches={})
         if self.state_path.exists():
             self.state = json.loads(self.state_path.read_text())
         self.state.setdefault("measurements", {})
         self.state.setdefault("track_metadata", {})
+        self.state.setdefault("root_status", {})
         self.thread = None
 
     @classmethod
@@ -165,14 +210,23 @@ class Catalogue:
         key = hashlib.sha256(json.dumps([str(p) for p in roots]).encode()).hexdigest()[:20]
         return cls(*roots, config.parent / f"catalogue-{key}.json")
 
+    def request_scan(self, match=False):
+        with self.lock:
+            self.scan_requested += 1
+            if match:
+                self.match_requested = self.scan_requested
+            self.wake.set()
+        return self.snapshot()
+
     def start(self, worker):
         def loop():
             while not self.stop.is_set():
-                if worker.acquire(blocking=False):
-                    worker.release()
-                    self.scan(worker)
-                self.wake.wait(45)
                 self.wake.clear()
+                if not worker.locked():
+                    self.scan(worker)
+                with self.lock:
+                    waiting = self.scan_completed < self.scan_requested
+                self.wake.wait(3 if waiting else 45)
         self.thread = threading.Thread(target=loop, daemon=True)
         self.thread.start()
 
@@ -182,22 +236,29 @@ class Catalogue:
         with self.lock:
             self.scanning = True
             previous = dict(self.state["files"])
+            request_id = self.scan_requested
         try:
-            found = {key: dict(item, available=False) for key, item in previous.items() if not Path(item["relative"]).name.startswith(".") and ".audiomaster-" not in item["name"]}
+            found = {key: dict(item, available=False, unavailable_reason="File not found in latest scan") for key, item in previous.items() if (not Path(item["relative"]).name.startswith(".") or item["relative"].endswith(".icloud")) and ".audiomaster-" not in item["name"]}
             notices = []
+            root_status = {}
             for kind, root in self.roots.items():
+                root_status[kind] = "complete"
                 if not root.is_dir() or root.is_symlink():
+                    root_status[kind] = "unavailable"
                     notices.append(f"{kind.capitalize()} folder unavailable")
                     continue
                 count = 0
-                for folder, dirs, files in os.walk(root, followlinks=False):
+                def walk_error(_):
+                    root_status[kind] = "incomplete"
+                for folder, dirs, files in os.walk(root, followlinks=False, onerror=walk_error):
                     dirs[:] = [d for d in dirs if not d.startswith(".") and not (Path(folder) / d).is_symlink()]
                     for filename in sorted(files):
                         if self.stop.is_set() or worker is not None and worker.locked():
                             # Pause indexing instead of delaying mastering. Keep last complete snapshot.
                             return
                         path = Path(folder) / filename
-                        if filename.startswith(".") or ".audiomaster-" in filename or path.suffix.lower() not in AUDIO:
+                        placeholder = filename.startswith(".") and filename.endswith(".icloud") and Path(filename[1:-7]).suffix.lower() in AUDIO
+                        if not placeholder and (filename.startswith(".") or ".audiomaster-" in filename or path.suffix.lower() not in AUDIO):
                             continue
                         count += 1
                         if count > MAX_FILES:
@@ -209,29 +270,61 @@ class Catalogue:
                             relative = str(path.relative_to(root))
                             key = identity(kind, info, relative)
                             # iCloud dataless files and files still being written must not be opened.
-                            available = (0 < info.st_size <= MAX_AUDIO and time.time() - info.st_mtime >= 2
-                                         and not getattr(info, "st_flags", 0) & getattr(stat, "SF_DATALESS", 0x40000000))
+                            reason = ("iCloud file not downloaded" if placeholder or getattr(info, "st_flags", 0) & getattr(stat, "SF_DATALESS", 0x40000000)
+                                      else "Empty audio file" if info.st_size <= 0
+                                      else "File exceeds audio transfer limit" if info.st_size > MAX_AUDIO
+                                      else "File still being written" if time.time() - info.st_mtime < 2 else None)
+                            available = reason is None
+                            if available:
+                                try:
+                                    with safe_open(root, relative):
+                                        pass
+                                except OSError:
+                                    available, reason = False, "File cannot be read"
                             cached = previous.get(key)
                             signature = [info.st_size, info.st_mtime_ns]
-                            if cached and cached.get("signature") == signature and cached.get("duration") is not None:
+                            if available and cached and cached.get("signature") == signature and cached.get("duration") is not None:
                                 meta = {k: cached[k] for k in ("title", "artist", "duration")}
                             else:
                                 meta = probe(root, relative) if available else dict(title=path.stem[:240], artist="", duration=None)
-                            found[key] = dict(id=key, kind=kind, relative=relative, name=filename, signature=signature,
-                                              available=available, size=info.st_size, **meta)
+                            shown_name = filename[1:-7] if placeholder else filename
+                            found[key] = dict(id=key, kind=kind, relative=relative, name=shown_name, signature=signature,
+                                              available=available, unavailable_reason=reason, size=info.st_size, **meta)
                         except OSError:
+                            root_status[kind] = "incomplete"
                             continue
                     if count > MAX_FILES:
+                        root_status[kind] = "incomplete"
                         notices.append(f"{kind.capitalize()} scan limited to {MAX_FILES} files")
                         break
+                if root_status[kind] == "incomplete":
+                    notices.append(f"{kind.capitalize()} folder scan incomplete")
+            for record in found.values():
+                if not record["available"] and root_status.get(record["kind"]) != "complete" and record.get("unavailable_reason") == "File not found in latest scan":
+                    record["unavailable_reason"] = "Folder scan incomplete; file not verified"
+            # An iCloud placeholder disappears on materialization. Do not count the
+            # old placeholder as missing if its actual audio file now exists.
+            local_paths = {(f["kind"], f["relative"]) for f in found.values() if f["available"]}
             with self.lock:
+                assigned = {k for r in self.state["releases"] for k in r["track_ids"]}
+                found = {k:f for k,f in found.items() if not (f["relative"].endswith(".icloud") and
+                    (f["kind"], str(Path(f["relative"]).with_name(f["name"]))) in local_paths and k not in assigned)}
                 self.state["files"] = found
                 self.state["scanned_at"] = time.time()
+                self.state["root_status"] = root_status
+                self.cached_match_rows = None
                 self.notice = "; ".join(notices)
                 atomic_json(self.state_path, self.state)
+                self.scan_completed = max(self.scan_completed, request_id)
+                if self.match_requested <= request_id:
+                    self.match_completed = self.match_requested
         except (OSError, ValueError) as exc:
             with self.lock:
                 self.notice = "Catalogue scan could not be saved; check the Mac folders."
+                self.state["root_status"] = {"original": "incomplete", "mastered": "incomplete"}
+                self.scan_completed = max(self.scan_completed, request_id)
+                if self.match_requested <= request_id:
+                    self.match_completed = self.match_requested
             print(f"Catalogue scan: {type(exc).__name__}", flush=True)
         finally:
             with self.lock:
@@ -241,76 +334,112 @@ class Catalogue:
     def snapshot(self):
         with self.lock:
             files = self.state["files"]
-            originals = [f for f in files.values() if f["kind"] == "original"]
-            masters = [f for f in files.values() if f["kind"] == "mastered" and f["available"]]
-            proposed = {}
-            manually_assigned = set(self.state["matches"].values())
-            name_forms = {f["id"]: forms(f) for f in originals + masters}
-            by_form = {}
-            by_id = {m["id"]: m for m in masters}
-            for m in masters:
-                for form in name_forms[m["id"]]:
-                    by_form.setdefault(form, set()).add(m["id"])
-            timed = sorted((m["duration"], m["id"]) for m in masters if m["duration"] is not None)
-            durations = [d for d, _ in timed]
-            for f in originals:
-                manual = self.state["matches"].get(f["id"])
-                if manual is not None:
-                    candidates = [files[manual]] if manual in files and files[manual]["available"] else []
-                    proposed[f["id"]] = (candidates, bool(candidates))
-                    continue
-                ranked = []
-                candidate_keys = set()
-                for form in name_forms[f["id"]]:
-                    candidate_keys.update(by_form.get(form, ()))
-                if f["duration"] is not None:
-                    d = f["duration"]
-                    tolerance = max(1.0, d * .01)
-                    candidate_keys.update(key for _, key in timed[bisect_left(durations, d-tolerance):bisect_right(durations, d+tolerance)])
-                for key in candidate_keys:
-                    m = by_id[key]
-                    if m["id"] in manually_assigned:
-                        continue
-                    score, duration_ok = compare(f, m, name_forms[f["id"]], name_forms[m["id"]])
-                    if score:
-                        ranked.append((score, duration_ok, m))
-                ranked.sort(key=lambda pair: (-pair[0], pair[2]["id"]))
-                candidates = [m for _, _, m in ranked[:12]]
-                confirmed = bool(ranked and ranked[0][1] and ranked[0][0] >= .94 and
-                                 (len(ranked) == 1 or ranked[0][0] - ranked[1][0] >= .08))
-                proposed[f["id"]] = (candidates, confirmed)
-            counts = {}
-            for candidates, ok in proposed.values():
-                if ok:
-                    counts[candidates[0]["id"]] = counts.get(candidates[0]["id"], 0) + 1
-            rows, used = [], set()
-            for f in originals:
-                candidates, ok = proposed[f["id"]]
-                match = candidates[0] if ok and counts[candidates[0]["id"]] == 1 else None
-                if match:
-                    used.add(match["id"])
-                status = "unavailable" if not f["available"] else "mastered" if match else "review" if candidates else "unmastered"
-                row = self.public_row(f, status, match)
-                row["candidate_ids"] = [c["id"] for c in candidates]
-                rows.append(row)
-            rows.extend(self.public_row(f, ("counterpart" if f["id"] in used else "unassigned") if f["available"] else "unavailable", None)
-                        for f in files.values() if f["kind"] == "mastered")
-            for row in rows:
-                metadata = self.state["track_metadata"].get(row["id"], {})
-                row["title"] = metadata.get("title", row["title"])
-                row["notes"] = metadata.get("notes", "")
-                measured_id = row["master_id"] or row["id"]
-                measured = self.state["measurements"].get(measured_id)
-                if measured and files.get(measured_id, {}).get("signature") == measured.get("signature"):
-                    row["measurement"] = measured["values"]
-            return dict(enabled=True, scanning=self.scanning, notice=self.notice, scanned_at=self.state["scanned_at"],
-                        revision=self.state["revision"], tracks=sorted(rows, key=lambda r: (r["title"].casefold(), r["id"])),
-                        releases=self.state["releases"])
+            cache_key = (self.state["revision"], self.state["scanned_at"])
+            if self.cached_match_rows is None or self.cached_match_rows[0] != cache_key:
+                self.cached_match_rows = (cache_key, self.match_rows(files))
+            rows = self.cached_match_rows[1]
+            return dict(enabled=True, scanning=self.scanning or self.scan_completed < self.scan_requested,
+                        matching=self.match_completed < self.match_requested, match_run=self.match_completed,
+                        notice=self.notice, scanned_at=self.state["scanned_at"], root_status=self.state["root_status"],
+                        revision=self.state["revision"], tracks=rows, releases=self.state["releases"])
+
+    def match_rows(self, files):
+        originals = [f for f in files.values() if f["kind"] == "original"]
+        masters = [f for f in files.values() if f["kind"] == "mastered"]
+        by_form, by_id = {}, {m["id"]: m for m in masters}
+        name_forms = {f["id"]: forms(f) for f in originals + masters}
+        for m in masters:
+            for form in broad_forms(m):
+                by_form.setdefault(form, set()).add(m["id"])
+        timed = sorted((m["duration"], m["id"]) for m in masters if m["duration"] is not None)
+        durations = [d for d, _ in timed]
+        manual_matches = self.state["matches"]
+        manually_assigned = set(manual_matches.values())
+        ranked_by_original, proposals = {}, {}
+        for f in originals:
+            key = f["id"]
+            manual = manual_matches.get(key)
+            if manual is not None:
+                candidate = files.get(manual)
+                ranked_by_original[key] = [candidate] if candidate else []
+                if candidate and candidate["available"] and f["available"]:
+                    proposals[key] = (2.0, candidate)
+                continue
+            candidates = set()
+            for form in broad_forms(f):
+                candidates.update(by_form.get(form, ()))
+            if f["duration"] is not None:
+                d = f["duration"]
+                tolerance = max(1.5, d * .015)
+                candidates.update(k for _, k in timed[bisect_left(durations, d-tolerance):bisect_right(durations, d+tolerance)])
+            ranked = []
+            for mkey in candidates:
+                m = by_id[mkey]
+                score, duration_ok = compare(f, m, name_forms[key], name_forms[mkey])
+                if score:
+                    ranked.append((score, duration_ok and m["available"] and mkey not in manually_assigned, m))
+            ranked.sort(key=lambda pair: (-pair[0], not pair[1], pair[2]["id"]))
+            ranked_by_original[key] = [m for _, _, m in ranked[:12]]
+            if ranked and ranked[0][1] and ranked[0][0] >= .91 and f["available"]:
+                # Prefer a unique full filename over a stripped-title match;
+                # otherwise competing near-equal candidates remain in Review.
+                margin = .025 if ranked[0][0] == 1.0 else .055
+                if len(ranked) == 1 or ranked[0][0] - ranked[1][0] >= margin:
+                    proposals[key] = (ranked[0][0], ranked[0][2])
+        grouped = {}
+        for key, (score, master) in proposals.items():
+            grouped.setdefault(master["id"], []).append((score, key))
+        confirmed = {}
+        for master_id, group in grouped.items():
+            group.sort(key=lambda item: (-item[0], item[1]))
+            score, winner = group[0]
+            # Exact/manual provenance can beat a weaker contender. Equal names
+            # across folders still need review, except explicit conversion pairs.
+            independent = [pair for pair in group[1:] if not conversion_equivalent(files[winner], files[pair[1]])]
+            if independent and score - independent[0][0] < .025:
+                continue
+            confirmed[winner] = by_id[master_id]
+            for _, other in group[1:]:
+                if conversion_equivalent(files[winner], files[other]):
+                    confirmed[other] = by_id[master_id]
+        # A manually assigned or already confirmed source can safely cover its
+        # explicit same-folder conversion variant. Don't override other choices.
+        alias_groups = {}
+        for original_id, m in confirmed.items():
+            f = files[original_id]
+            alias_groups.setdefault((normalized(f["name"]), str(Path(f["relative"]).parent)), []).append((f, m))
+        for f in originals:
+            key = f["id"]
+            if key in confirmed or key in manual_matches:
+                continue
+            possible = alias_groups.get((normalized(f["name"]), str(Path(f["relative"]).parent)), ())
+            equivalent = {m["id"]: m for original, m in possible if conversion_equivalent(f, original)}
+            if len(equivalent) == 1:
+                confirmed[key] = next(iter(equivalent.values()))
+        rows, used = [], {m["id"] for m in confirmed.values()}
+        for f in originals:
+            candidates = ranked_by_original.get(f["id"], [])
+            match = confirmed.get(f["id"])
+            status = "unavailable" if not f["available"] else "mastered" if match else "review" if candidates else "unmastered"
+            row = self.public_row(f, status, match)
+            row["candidate_ids"] = [c["id"] for c in candidates]
+            rows.append(row)
+        rows.extend(self.public_row(f, ("counterpart" if f["id"] in used else "unassigned") if f["available"] else "unavailable", None)
+                    for f in masters)
+        for row in rows:
+            metadata = self.state["track_metadata"].get(row["id"], {})
+            row["title"] = metadata.get("title", row["title"])
+            row["notes"] = metadata.get("notes", "")
+            measured_id = row["master_id"] or row["id"]
+            measured = self.state["measurements"].get(measured_id)
+            if measured and files.get(measured_id, {}).get("signature") == measured.get("signature"):
+                row["measurement"] = measured["values"]
+        return sorted(rows, key=lambda r: (r["title"].casefold(), r["id"]))
 
     @staticmethod
     def public_row(f, status, match):
         return {**{k: f[k] for k in ("id", "kind", "name", "relative", "title", "artist", "duration", "available")},
-                "status": status, "master_id": match["id"] if match else None,
+                "status": status, "unavailable_reason": f.get("unavailable_reason"), "master_id": match["id"] if match else None,
                 "master_name": match["name"] if match else None}
 
     def open_audio(self, key):
@@ -359,6 +488,7 @@ class Catalogue:
                     key = identity("mastered", info, name)
                     with self.lock:
                         self.state["measurements"][key] = dict(signature=[info.st_size, info.st_mtime_ns], values=values)
+                        self.cached_match_rows = None
                         atomic_json(self.state_path, self.state)
                     saved += 1
                 finally:

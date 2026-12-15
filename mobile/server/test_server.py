@@ -128,6 +128,14 @@ class ContractTests(unittest.TestCase):
         self.rejected(404, "/library/audio/" + "x"*32)
         edit = self.request("/library/edit", "POST", {"action": "create", "revision": data["revision"], "title": "EP", "kind": "ep"})
         self.assertEqual(edit["releases"][0]["title"], "EP")
+        self.rejected(401, "/library/auto-match", "POST", b"", token="bad")
+        matching = self.request("/library/auto-match", "POST", b"")
+        self.assertTrue(matching["matching"])
+        self.assertTrue(matching["scanning"])
+        with patch("catalogue.probe", return_value=dict(duration=2, title="a", artist="")):
+            self.bridge.catalogue.scan()
+        self.assertFalse(self.request("/library")["matching"])
+
         self.rejected(409, "/library/edit", "POST", {"action": "create", "revision": 0, "title": "stale", "kind": "ep"})
 
     def test_auth_and_validation(self):

@@ -138,7 +138,7 @@ class CatalogueTests(unittest.TestCase):
         rows = {t["name"]: t for t in self.catalogue.snapshot()["tracks"]}
         self.assertEqual(rows["Uploader - Artist - Night Drive (prod. X)_from_m4a.wav"]["status"], "mastered")
         self.assertEqual(rows["Ocean Breez.wav"]["status"], "mastered")
-        self.assertEqual(rows["Track v1.wav"]["status"], "unmastered")
+        self.assertEqual(rows["Track v1.wav"]["status"], "review")  # Different version: suggested for review, never confirmed
         self.assertEqual(rows["Same Title.wav"]["status"], "review")
         self.assertNotIn(".temp_mastered.wav", rows)
 
@@ -161,3 +161,69 @@ class CatalogueTests(unittest.TestCase):
         self.assertTrue((self.original / "Another Track.wav").exists())
         self.edit("import_releases", imports=[dict(title="EP", kind="ep", tracks=["Another Track", "A Long Song", "Missing"])])
         self.assertEqual(len(self.catalogue.snapshot()["releases"]), 1)
+
+    def test_underscore_download_and_explicit_conversion_aliases(self):
+        self.audio("*Artist_-_Fakkannickk_prod._Someone.m4a", self.original, 12)
+        self.audio("*Artist_-_Fakkannickk_prod._Someone_from_m4a.wav", self.original, 12)
+        self.audio("Fakkannickk_mastered.wav", self.mastered, 12)
+        self.audio("Other_-_Under_Pressure_prod._Someone_extended.wav", self.original, 13)
+        self.audio("Under Pressure Snippet_mastered.wav", self.mastered, 13)
+        self.scan()
+        rows = {r["name"]: r for r in self.catalogue.snapshot()["tracks"]}
+        originals = [r for r in rows.values() if "Fakkannickk" in r["name"] and r["kind"] == "original"]
+        self.assertEqual(len(originals), 2)
+        self.assertTrue(all(r["status"] == "mastered" for r in originals), originals)
+        self.assertEqual(len({r["master_id"] for r in originals}), 1)
+        self.assertEqual(rows["Other_-_Under_Pressure_prod._Someone_extended.wav"]["status"], "review")
+
+    def test_distinct_same_name_sources_do_not_share_master(self):
+        for folder in ("a", "b"):
+            sub = self.original / folder
+            sub.mkdir()
+            self.audio("Same Song.wav", sub, 9)
+        self.audio("Same Song_mastered.wav", self.mastered, 9)
+        self.scan()
+        self.assertTrue(all(r["status"] == "review" for r in self.catalogue.snapshot()["tracks"] if r["kind"] == "original"))
+
+    def test_auto_match_request_and_unavailable_root(self):
+        self.audio("Song.wav", self.original, 5)
+        self.audio("Song_mastered.wav", self.mastered, 5)
+        self.scan()
+        initial = self.catalogue.snapshot()
+        self.assertEqual(initial["root_status"], {"original":"complete","mastered":"complete"})
+        requested = self.catalogue.request_scan(match=True)
+        self.assertTrue(requested["matching"])
+        self.assertTrue(requested["scanning"])
+        self.scan()
+        self.assertFalse(self.catalogue.snapshot()["matching"])
+        self.assertGreater(self.catalogue.snapshot()["match_run"], 0)
+        self.mastered.rename(self.root / "offline")
+        self.scan()
+        state = self.catalogue.snapshot()
+        self.assertEqual(state["root_status"]["mastered"], "unavailable")
+        self.assertEqual(self.original_row()["status"], "review")
+        missing = next(r for r in state["tracks"] if r["kind"] == "mastered")
+        self.assertFalse(missing["available"])
+        self.assertIn("incomplete", missing["unavailable_reason"])
+
+    def test_cloud_placeholder_detected_without_probe(self):
+        (self.original / ".Song.wav.icloud").write_bytes(b"placeholder")
+        self.assertEqual(self.scan(), 0)
+        row = self.original_row()
+        self.assertEqual(row["status"], "unavailable")
+        self.assertEqual(row["unavailable_reason"], "iCloud file not downloaded")
+        (self.original / ".Song.wav.icloud").unlink()
+        self.audio("Song.wav", self.original)
+        self.scan()
+        self.assertEqual(len(self.catalogue.snapshot()["tracks"]), 1)
+
+    def test_manual_match_survives_auto_match(self):
+        self.audio("Song.wav", self.original, 3)
+        self.audio("Other_mastered.wav", self.mastered, 3)
+        self.scan()
+        original = self.original_row()
+        master = next(r for r in self.catalogue.snapshot()["tracks"] if r["kind"] == "mastered")
+        self.edit("match", original=original["id"], master=master["id"])
+        self.catalogue.request_scan(match=True)
+        self.scan()
+        self.assertEqual(self.original_row()["master_id"], master["id"])
