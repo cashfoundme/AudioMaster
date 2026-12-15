@@ -17,7 +17,7 @@ from server import Bridge, Handler, Server, validate, APIError, PairingWindow, p
 
 TOKEN = "test-pairing-token-123456789"
 STUB = """
-import json, os, pathlib, sys
+import json, os, pathlib, sys, time
 a = sys.argv[1:]
 with open(os.environ["AM_TEST_CALL_LOG"], "a") as log:
     log.write(a[0] + "\\n")
@@ -35,9 +35,16 @@ elif a[0] == "album":
     if "--help" in a:
         if os.environ.get("AM_TEST_ALBUM_JSON") == "1":
             print("      --json  Print verified results")
+        if os.environ.get("AM_TEST_PROGRESS") == "1":
+            print("      --progress-json  Emit progress events")
         sys.exit(0)
     out = pathlib.Path(a[a.index("--output-directory")+1])
     inputs = a[1:a.index("--output-directory")]
+    if "--progress-json" in a:
+        print("AUDIOMASTER_PROGRESS " + json.dumps({"stage":"analyzing","completed":1,"total":3*len(inputs)+1,"track":2}), file=sys.stderr, flush=True)
+        time.sleep(.25)
+        print("AUDIOMASTER_PROGRESS " + json.dumps({"stage":"mastering","completed":len(inputs),"total":3*len(inputs)+1,"track":1}), file=sys.stderr, flush=True)
+        time.sleep(.25)
     tracks = []
     measurements = []
     offsets = next(x for x in a if x.startswith("--track-offsets-lu=")).split("=")[1].split(",")
@@ -189,6 +196,25 @@ class ContractTests(unittest.TestCase):
         self.bridge.env["AM_TEST_ALBUM_JSON"] = "1"
         self.test_album_offsets_and_duplicate_names()
         self.assertEqual(self.call_log.read_text().splitlines().count("analyze"), 0)
+
+    def test_album_live_progress(self):
+        self.bridge.env["AM_TEST_ALBUM_JSON"] = "1"
+        self.bridge.env["AM_TEST_PROGRESS"] = "1"
+        job = self.create(mode="album", tracks=["a.wav", "b.wav"])
+        for i in range(2):
+            self.request(f"/jobs/{job}/inputs/{i}", "PUT", b"audio")
+        self.request(f"/jobs/{job}/start", "POST", b"")
+        seen = set()
+        for _ in range(100):
+            state = self.request(f"/jobs/{job}")
+            if state["progress_completed"] is not None:
+                seen.add(state["progress_completed"])
+            if state["state"] == "complete":
+                break
+            time.sleep(.03)
+        self.assertEqual(state["state"], "complete")
+        self.assertEqual(state["progress_total"], 7)
+        self.assertTrue({1, 2, 7}.issubset(seen), seen)
 
     def test_album_legacy_still_analyzes(self):
         self.test_album_offsets_and_duplicate_names()

@@ -52,6 +52,10 @@ pub struct AlbumArgs {
     /// Print machine-readable verified mastering results.
     #[arg(long)]
     pub json: bool,
+
+    /// Emit structured progress events on stderr (stdout remains unchanged).
+    #[arg(long)]
+    pub progress_json: bool,
 }
 
 pub async fn run(args: AlbumArgs) -> Result<()> {
@@ -84,7 +88,13 @@ pub async fn run(args: AlbumArgs) -> Result<()> {
             job.input_paths.len()
         );
     }
-    let result = album::run(&job, &config).await?;
+    let result = album::run_with_progress(&job, &config, |stage, completed, total, track| {
+        if args.progress_json {
+            eprintln!("AUDIOMASTER_PROGRESS {}", serde_json::json!({
+                "stage": stage, "completed": completed, "total": total, "track": track
+            }));
+        }
+    }).await?;
     if args.json {
         let tracks: Vec<_> = result.tracks.iter().map(|track| &track.result).collect();
         println!("{}", serde_json::to_string(&serde_json::json!({ "tracks": tracks }))?);

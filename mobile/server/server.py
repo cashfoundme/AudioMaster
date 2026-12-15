@@ -110,11 +110,14 @@ class Job:
         self.cancel = threading.Event()
         self.lock = threading.RLock()
         self.process = None
+        self.progress_completed = None
+        self.progress_total = None
 
     def snapshot(self):
         with self.lock:
             return dict(id=self.id, state=self.state, message=self.message, uploaded=len(self.uploaded),
-                        expected=len(self.inputs), results=self.results.copy(), report=self.report)
+                        expected=len(self.inputs), results=self.results.copy(), report=self.report,
+                        progress_completed=self.progress_completed, progress_total=self.progress_total)
 
     def terminate(self):
         with self.lock:
@@ -195,6 +198,7 @@ class Bridge:
         self.worker = threading.Lock()
         self.env = dict(os.environ, MASTERING_PROJECT_DIR=str(PROJECT), RUST_LOG="off", NO_COLOR="1")
         self.album_json = None
+        self.album_progress = False
         self.catalogue = None
 
     def get(self, job_id):
@@ -211,6 +215,25 @@ class Bridge:
             self.jobs[job.id] = job
             return job
 
+    @staticmethod
+    def progress_event(job, line):
+        if not line.startswith("AUDIOMASTER_PROGRESS "):
+            return
+        try:
+            event = json.loads(line.split(" ", 1)[1])
+            stage, done, total, track = (event[k] for k in ("stage", "completed", "total", "track"))
+            n = len(job.spec["tracks"])
+            if stage not in ("analyzing", "mastering", "verifying", "publishing") or type(done) is not int or type(total) is not int or type(track) is not int or total != 3*n+1 or not 0 <= done < total or not 0 <= track <= n:
+                return
+            with job.lock:
+                if job.cancel.is_set() or (job.progress_completed is not None and done < job.progress_completed):
+                    return
+                job.progress_completed, job.progress_total = done, total
+                labels = {"analyzing": "Analyzing", "mastering": "Mastering", "verifying": "Verifying", "publishing": "Preparing album report"}
+                job.message = labels[stage] + (f" track {track} of {n}" if track else "")
+        except (ValueError, TypeError, KeyError):
+            pass
+
     def run_cli(self, job, args):
         with job.lock:
             if job.cancel.is_set():
@@ -219,15 +242,32 @@ class Bridge:
                                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
                                            start_new_session=True)
             process = job.process
+        # Drain both streams concurrently: progress is available while the CLI
+        # runs, stdout JSON is unchanged, and full pipes cannot deadlock.
+        output = []
+        def read_output():
+            with process.stdout as stream:
+                output.append(stream.read())
+        def read_progress():
+            with process.stderr as stream:
+                for line in stream:
+                    self.progress_event(job, line)
+        readers = [threading.Thread(target=read_output, daemon=True),
+                   threading.Thread(target=read_progress, daemon=True)]
+        for reader in readers:
+            reader.start()
         try:
-            stdout, stderr = process.communicate(timeout=1800)
+            process.wait(timeout=1800)
         except subprocess.TimeoutExpired:
             os.killpg(process.pid, signal.SIGKILL)
-            process.communicate()
+            process.wait()
             raise RuntimeError("Mastering command timed out")
         finally:
+            for reader in readers:
+                reader.join()
             with job.lock:
                 job.process = None
+        stdout = "".join(output)
         if job.cancel.is_set():
             raise RuntimeError("Cancelled")
         if process.returncode != 0:
@@ -265,6 +305,8 @@ class Bridge:
                     if job.cancel.is_set():
                         raise RuntimeError("Cancelled")
                     job.state, job.message = "complete", "Complete"
+                    if job.progress_total is not None:
+                        job.progress_completed = job.progress_total
             except Exception as exc:
                 with job.lock:
                     job.files.clear()
@@ -280,6 +322,7 @@ class Bridge:
                 probe = subprocess.run([self.cli, "album", "--help"], cwd=PROJECT, env=self.env,
                                        capture_output=True, text=True, timeout=10)
                 self.album_json = probe.returncode == 0 and bool(re.search(r"(?m)^\s*--json(?:\s|$)", probe.stdout))
+                self.album_progress = probe.returncode == 0 and bool(re.search(r"(?m)^\s*--progress-json(?:\s|$)", probe.stdout))
             except (OSError, subprocess.TimeoutExpired):
                 self.album_json = False
         return self.album_json
@@ -294,7 +337,7 @@ class Bridge:
             modern = self.supports_album_json()
             raw = self.run_cli(job, ["album", *paths, "--output-directory", job.root / "out",
                                f"--max-relative-offset-lu={s['max_relative_offset_lu']}",
-                               "--track-offsets-lu=" + ",".join(map(str, s["offsets"])), *self.options(job), *(["--json"] if modern else [])])
+                               "--track-offsets-lu=" + ",".join(map(str, s["offsets"])), *self.options(job), *(["--json"] if modern else []), *(["--progress-json"] if self.album_progress else [])])
             measurements = json.loads(raw)["tracks"] if modern else None
             report_path = job.root / "out" / "audiomaster-album-report.json"
             report = json.loads(report_path.read_text())
@@ -323,7 +366,8 @@ class Bridge:
         else:
             for i, path in enumerate(paths):
                 with job.lock:
-                    job.message = f"{'Analyzing' if s['mode'] == 'analyze' else 'Mastering'} {i+1}/{len(paths)}"
+                    job.message = f"{'Analyzing' if s['mode'] == 'analyze' else 'Mastering'} track {i+1} of {len(paths)}"
+                    job.progress_completed, job.progress_total = i, len(paths)
                 if s["mode"] == "analyze":
                     pre = json.loads(self.run_cli(job, ["analyze", path, "--json"]))
                     results.append(self.result(job, i, pre, None, [], files, None, None))

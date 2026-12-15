@@ -123,3 +123,41 @@ class CatalogueTests(unittest.TestCase):
             self.scan()
         self.assertEqual(self.original_row()["measurement"]["lufs"], -12.0)
         self.assertEqual(self.original_row()["status"], "mastered")
+
+    def test_download_names_and_fuzzy_matching(self):
+        self.audio("Uploader - Artist - Night Drive (prod. X)_from_m4a.wav", self.original, 4)
+        self.audio("night drive_mastered.wav", self.mastered, 4)
+        self.audio("Ocean Breez.wav", self.original, 5)
+        self.audio("Ocean Breeze_mastered.wav", self.mastered, 5)
+        self.audio("Track v1.wav", self.original, 6)
+        self.audio("Track v2_mastered.wav", self.mastered, 6)
+        self.audio("Same Title.wav", self.original, 7)
+        self.audio("Same Title_mastered.wav", self.mastered, 12)
+        self.audio(".temp_mastered.wav", self.original)
+        self.scan()
+        rows = {t["name"]: t for t in self.catalogue.snapshot()["tracks"]}
+        self.assertEqual(rows["Uploader - Artist - Night Drive (prod. X)_from_m4a.wav"]["status"], "mastered")
+        self.assertEqual(rows["Ocean Breez.wav"]["status"], "mastered")
+        self.assertEqual(rows["Track v1.wav"]["status"], "unmastered")
+        self.assertEqual(rows["Same Title.wav"]["status"], "review")
+        self.assertNotIn(".temp_mastered.wav", rows)
+
+    def test_release_import_and_track_metadata(self):
+        self.audio("A Long Song_from_m4a.wav", self.original)
+        self.audio("Another Track.wav", self.original)
+        self.scan()
+        result = self.edit("import_releases", imports=[dict(title="EP", kind="ep", tracks=["Another Track", "A Long Song", "Missing"])])
+        release = result["releases"][0]
+        by_id = {r["id"]: r for r in result["tracks"]}
+        self.assertEqual([by_id[i]["name"] for i in release["track_ids"]], ["Another Track.wav", "A Long Song_from_m4a.wav"])
+        self.assertEqual(release["unresolved_titles"], ["Missing"])
+        key = release["track_ids"][0]
+        self.edit("rename_track", id=key, title="New display title")
+        self.edit("track_notes", id=key, notes="My notes")
+        restored = Catalogue(self.original, self.mastered, self.state).snapshot()
+        row = next(r for r in restored["tracks"] if r["id"] == key)
+        self.assertEqual(row["title"], "New display title")
+        self.assertEqual(row["notes"], "My notes")
+        self.assertTrue((self.original / "Another Track.wav").exists())
+        self.edit("import_releases", imports=[dict(title="EP", kind="ep", tracks=["Another Track", "A Long Song", "Missing"])])
+        self.assertEqual(len(self.catalogue.snapshot()["releases"]), 1)

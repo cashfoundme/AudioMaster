@@ -1,5 +1,7 @@
 """Private, read-only audio catalogue; editable release metadata is separate from files."""
 import hashlib
+from difflib import SequenceMatcher
+from bisect import bisect_left, bisect_right
 import json
 import math
 import os
@@ -40,10 +42,56 @@ def atomic_json(path, value):
         Path(temp).unlink(missing_ok=True)
 
 
+def title_forms(value, artist=""):
+    """Retain alternate mix/version qualifiers; strip only known packaging noise."""
+    stem = unicodedata.normalize("NFKC", str(value)).casefold().strip()
+    stem = re.sub(r"\.(?:wav|flac|mp3|m4a|aac|aiff?|ogg|opus|alac|wma)$", "", stem)
+    stem = re.sub(r"(?:[\s_-]+(?:mastered|from[\s_-]+(?:m4a|mp3|wav|flac|aac|aiff?|ogg|opus)|converted))+$", "", stem)
+    stem = re.sub(r"\s*[([]\s*prod(?:uced by|\.?\s+by|\.?)\s+[^)\]]+[)\]]", "", stem)
+    stem = re.sub(r"\s+prod\.?\s+.+$", "", stem)
+    parts = re.split(r"\s+[–—-]\s+", stem)
+    # Channel/uploader and artist prefixes are common in downloaded files.
+    variants = [stem]
+    if len(parts) >= 3:
+        variants.append(" - ".join(parts[2:]))
+    if len(parts) >= 2:
+        variants.append(" - ".join(parts[1:]))
+        if artist and parts[0].strip() == artist.casefold().strip():
+            variants.append(" - ".join(parts[1:]))
+    return {''.join(c for c in x if c.isalnum()) for x in variants if any(c.isalnum() for c in x)}
+
+
 def normalized(relative):
-    stem = Path(relative).stem.casefold()
-    stem = re.sub(r"(?:[\s_-]+mastered)+$", "", stem)
-    return "".join(c for c in unicodedata.normalize("NFKC", stem) if c.isalnum())
+    return max(title_forms(Path(relative).name), key=len, default="")
+
+
+def forms(record):
+    return title_forms(record["name"], record.get("artist", "")) | title_forms(record.get("title", ""), record.get("artist", ""))
+
+
+def version_markers(record):
+    value = unicodedata.normalize("NFKC", record["name"]).casefold()
+    return set(re.findall(r"\b(?:v\s*\d+|version\s*\d+|remix|demo|snippet|live|acoustic|instrumental|clean|explicit|sped up|slowed)\b", value.replace("_", " ")))
+
+
+def compare(a, b, af, bf):
+    if version_markers(a) != version_markers(b):
+        return (0.85, False) if af & bf else (0.0, False)
+    da, db = a.get("duration"), b.get("duration")
+    duration_known = da is not None and db is not None
+    close = duration_known and abs(da - db) <= max(1.0, da * .01)
+    exact = af & bf
+    if duration_known and not close:
+        return (0.85, False) if exact else (0.0, False)
+    if exact:
+        return (0.99 if len(max(exact, key=len)) >= 3 or normalized(a["name"]) == normalized(b["name"]) else 0.90), close
+    # Fuzzy typo matching requires measured duration and nontrivial titles.
+    if not close:
+        return 0.0, False
+    similarity = max((SequenceMatcher(None, x, y, autojunk=False).ratio()
+                      for x in af for y in bf if min(len(x), len(y)) >= 6
+                      and abs(len(x)-len(y)) <= max(len(x),len(y)) * .3), default=0.0)
+    return (similarity if similarity >= .82 else 0), close
 
 
 def identity(kind, info, relative):
@@ -104,6 +152,7 @@ class Catalogue:
         if self.state_path.exists():
             self.state = json.loads(self.state_path.read_text())
         self.state.setdefault("measurements", {})
+        self.state.setdefault("track_metadata", {})
         self.thread = None
 
     @classmethod
@@ -134,7 +183,7 @@ class Catalogue:
             self.scanning = True
             previous = dict(self.state["files"])
         try:
-            found = {key: dict(item, available=False) for key, item in previous.items()}
+            found = {key: dict(item, available=False) for key, item in previous.items() if not Path(item["relative"]).name.startswith(".") and ".audiomaster-" not in item["name"]}
             notices = []
             for kind, root in self.roots.items():
                 if not root.is_dir() or root.is_symlink():
@@ -142,13 +191,13 @@ class Catalogue:
                     continue
                 count = 0
                 for folder, dirs, files in os.walk(root, followlinks=False):
-                    dirs[:] = [d for d in dirs if not (Path(folder) / d).is_symlink()]
+                    dirs[:] = [d for d in dirs if not d.startswith(".") and not (Path(folder) / d).is_symlink()]
                     for filename in sorted(files):
                         if self.stop.is_set() or worker is not None and worker.locked():
                             # Pause indexing instead of delaying mastering. Keep last complete snapshot.
                             return
                         path = Path(folder) / filename
-                        if path.suffix.lower() not in AUDIO:
+                        if filename.startswith(".") or ".audiomaster-" in filename or path.suffix.lower() not in AUDIO:
                             continue
                         count += 1
                         if count > MAX_FILES:
@@ -194,23 +243,42 @@ class Catalogue:
             files = self.state["files"]
             originals = [f for f in files.values() if f["kind"] == "original"]
             masters = [f for f in files.values() if f["kind"] == "mastered" and f["available"]]
-            by_name = {}
-            for m in masters:
-                by_name.setdefault(normalized(m["relative"]), []).append(m)
             proposed = {}
             manually_assigned = set(self.state["matches"].values())
+            name_forms = {f["id"]: forms(f) for f in originals + masters}
+            by_form = {}
+            by_id = {m["id"]: m for m in masters}
+            for m in masters:
+                for form in name_forms[m["id"]]:
+                    by_form.setdefault(form, set()).add(m["id"])
+            timed = sorted((m["duration"], m["id"]) for m in masters if m["duration"] is not None)
+            durations = [d for d, _ in timed]
             for f in originals:
-                candidates = by_name.get(normalized(f["relative"]), [])
                 manual = self.state["matches"].get(f["id"])
                 if manual is not None:
                     candidates = [files[manual]] if manual in files and files[manual]["available"] else []
-                    confirmed = bool(candidates)
-                else:
-                    candidates = [c for c in candidates if c["id"] not in manually_assigned]
-                    confirmed = (len(candidates) == 1 and f["duration"] is not None and candidates[0]["duration"] is not None
-                                 and abs(f["duration"] - candidates[0]["duration"]) <= max(1, f["duration"] * .01))
+                    proposed[f["id"]] = (candidates, bool(candidates))
+                    continue
+                ranked = []
+                candidate_keys = set()
+                for form in name_forms[f["id"]]:
+                    candidate_keys.update(by_form.get(form, ()))
+                if f["duration"] is not None:
+                    d = f["duration"]
+                    tolerance = max(1.0, d * .01)
+                    candidate_keys.update(key for _, key in timed[bisect_left(durations, d-tolerance):bisect_right(durations, d+tolerance)])
+                for key in candidate_keys:
+                    m = by_id[key]
+                    if m["id"] in manually_assigned:
+                        continue
+                    score, duration_ok = compare(f, m, name_forms[f["id"]], name_forms[m["id"]])
+                    if score:
+                        ranked.append((score, duration_ok, m))
+                ranked.sort(key=lambda pair: (-pair[0], pair[2]["id"]))
+                candidates = [m for _, _, m in ranked[:12]]
+                confirmed = bool(ranked and ranked[0][1] and ranked[0][0] >= .94 and
+                                 (len(ranked) == 1 or ranked[0][0] - ranked[1][0] >= .08))
                 proposed[f["id"]] = (candidates, confirmed)
-            # Never automatically match the same master to multiple originals.
             counts = {}
             for candidates, ok in proposed.values():
                 if ok:
@@ -222,10 +290,15 @@ class Catalogue:
                 if match:
                     used.add(match["id"])
                 status = "unavailable" if not f["available"] else "mastered" if match else "review" if candidates else "unmastered"
-                rows.append(self.public_row(f, status, match))
+                row = self.public_row(f, status, match)
+                row["candidate_ids"] = [c["id"] for c in candidates]
+                rows.append(row)
             rows.extend(self.public_row(f, ("counterpart" if f["id"] in used else "unassigned") if f["available"] else "unavailable", None)
                         for f in files.values() if f["kind"] == "mastered")
             for row in rows:
+                metadata = self.state["track_metadata"].get(row["id"], {})
+                row["title"] = metadata.get("title", row["title"])
+                row["notes"] = metadata.get("notes", "")
                 measured_id = row["master_id"] or row["id"]
                 measured = self.state["measurements"].get(measured_id)
                 if measured and files.get(measured_id, {}).get("signature") == measured.get("signature"):
@@ -332,6 +405,56 @@ class Catalogue:
                     if any(k != original and v == master for k, v in draft["matches"].items()):
                         raise CatalogueError(409, "Master already manually assigned")
                     draft["matches"][original] = master
+            elif action in ("rename_track", "track_notes"):
+                if not isinstance(key, str) or key not in draft["files"]:
+                    raise CatalogueError(404, "Track not found")
+                field = "title" if action == "rename_track" else "notes"
+                value = data.get(field)
+                if not isinstance(value, str) or len(value) > (240 if field == "title" else 4000) or (field == "title" and not value.strip()):
+                    raise CatalogueError(400, "Invalid track metadata")
+                draft["track_metadata"].setdefault(key, {})[field] = value.strip()
+            elif action == "import_releases":
+                imported = data.get("imports")
+                if not isinstance(imported, list) or not 1 <= len(imported) <= 50:
+                    raise CatalogueError(400, "Invalid release list")
+                available = [r for r in self.snapshot()["tracks"] if r["available"] and r["status"] != "counterpart"]
+                for entry in imported:
+                    if not isinstance(entry, dict):
+                        raise CatalogueError(400, "Invalid release")
+                    title, kind, titles = entry.get("title"), entry.get("kind", "ep"), entry.get("tracks")
+                    if not isinstance(title, str) or not title.strip() or len(title) > 120 or kind not in ("ep", "album", "single") or not isinstance(titles, list) or len(titles) > 500 or any(not isinstance(t,str) or not t.strip() or len(t)>240 for t in titles):
+                        raise CatalogueError(400, "Invalid release")
+                    existing = next((r for r in releases if r["title"].casefold() == title.casefold() and r["kind"] == kind), None)
+                    if existing is None:
+                        if len(releases) >= MAX_RELEASES:
+                            raise CatalogueError(413, "Collection limit reached")
+                        existing = dict(id=uuid.uuid4().hex, title=title.strip(), kind=kind, parent=None, track_ids=[], cover=None)
+                        releases.append(existing)
+                    ids, unresolved = [], []
+                    for t in titles:
+                        query = title_forms(t)
+                        ranked = []
+                        for r in available:
+                            f = forms(r)
+                            # Exact normalized title, or a very close typo. Short names
+                            # require exact matches; no duration is supplied by a list.
+                            if query & f:
+                                score = 1.0
+                            else:
+                                score = max((SequenceMatcher(None,x,y,autojunk=False).ratio() for x in query for y in f if min(len(x),len(y))>=7), default=0)
+                            if score >= .92:
+                                ranked.append((score, r["id"]))
+                        ranked.sort(reverse=True)
+                        if ranked and (len(ranked)==1 or ranked[0][0]-ranked[1][0]>=.08) and ranked[0][1] not in ids:
+                            ids.append(ranked[0][1])
+                        else:
+                            unresolved.append(t)
+                    if not existing["track_ids"] or existing.get("imported_order") == existing["track_ids"]:
+                        existing["track_ids"] = ids + [key for key in existing["track_ids"] if key not in ids]
+                        existing["imported_order"] = list(existing["track_ids"])
+                    else:
+                        existing["track_ids"] = list(dict.fromkeys(existing["track_ids"] + ids))
+                    existing["unresolved_titles"] = unresolved
             elif item is None:
                 raise CatalogueError(404, "Collection not found")
             elif action == "rename":

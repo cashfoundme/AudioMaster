@@ -55,6 +55,15 @@ pub struct AlbumResult {
 }
 
 pub async fn run(job: &AlbumJob, config: &Config) -> Result<AlbumResult> {
+    run_with_progress(job, config, |_, _, _, _| {}).await
+}
+
+/// Reports completed work units, not an estimate of elapsed time.
+pub async fn run_with_progress(
+    job: &AlbumJob, config: &Config, mut progress: impl FnMut(&str, usize, usize, usize),
+) -> Result<AlbumResult> {
+    let n = job.input_paths.len();
+    let total = 3 * n + 1;
     anyhow::ensure!(
         job.input_paths.len() >= 2,
         "Album mode requires at least two tracks"
@@ -72,7 +81,8 @@ pub async fn run(job: &AlbumJob, config: &Config) -> Result<AlbumResult> {
     })?;
 
     let mut analyses = Vec::with_capacity(job.input_paths.len());
-    for input in &job.input_paths {
+    for (index, input) in job.input_paths.iter().enumerate() {
+        progress("analyzing", index, total, index + 1);
         pipeline::validate_input(input)?;
         analyses.push(analysis::analyze_file(input).await?);
     }
@@ -142,6 +152,7 @@ pub async fn run(job: &AlbumJob, config: &Config) -> Result<AlbumResult> {
         .zip(&destinations)
         .zip(assigned_targets)
     {
+        progress("mastering", n + tracks.len(), total, tracks.len() + 1);
         let staged_output = staging_directory.join(
             destination
                 .file_name()
@@ -174,7 +185,8 @@ pub async fn run(job: &AlbumJob, config: &Config) -> Result<AlbumResult> {
         });
     }
 
-    for track in &mut tracks {
+    for (index, track) in tracks.iter_mut().enumerate() {
+        progress("verifying", 2 * n + index, total, index + 1);
         track.sha256 = sha256_file(&track.result.output_path)?;
     }
     let delivered: Vec<f64> = tracks
@@ -217,6 +229,7 @@ pub async fn run(job: &AlbumJob, config: &Config) -> Result<AlbumResult> {
             "warnings": track.result.warnings,
         })).collect::<Vec<_>>()
     });
+    progress("publishing", 3 * n, total, 0);
     let staged_report = staging_directory.join("audiomaster-album-report.json");
     std::fs::write(&staged_report, serde_json::to_vec_pretty(&report)?)?;
 

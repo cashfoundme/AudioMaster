@@ -73,6 +73,8 @@ struct JobStatus: Decodable {
     let message: String
     let uploaded: Int
     let expected: Int
+    let progress_completed: Int?
+    let progress_total: Int?
     let results: [TrackResult]
     let report: AlbumReport?
     var terminal: Bool { ["complete", "failed", "cancelled"].contains(state) }

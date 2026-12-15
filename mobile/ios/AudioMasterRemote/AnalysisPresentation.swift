@@ -160,8 +160,8 @@ enum MasteringGuidance {
         let suggestedTarget: Double
         var constrained: Bool { suggestedGain < requestedGain - 0.005 }
         var direction: String {
-            if requestedGain < -0.05 { return "Attenuation recommended" }
-            if requestedGain > 0.05 { return "Amplification recommended" }
+            if suggestedGain < -0.05 { return "Turn the track down" }
+            if suggestedGain > 0.05 { return "Turn the track up" }
             return "Near your target"
         }
     }

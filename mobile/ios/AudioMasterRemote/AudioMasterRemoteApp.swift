@@ -325,7 +325,7 @@ final class Workspace: ObservableObject {
         maxOffset = 1.5; albumMode = true; saveDefaults()
     }
     var diagnostics: String {
-        let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.2.5"
+        let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.2.6"
         let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "7"
         let checkTime = checkedAt.map { ISO8601DateFormatter().string(from: $0) } ?? "Never"
         let transport = URLComponents(string: address)?.scheme == "https" ? "HTTPS" : (address.isEmpty ? "Not set" : "HTTP (private LAN/VPN)")
@@ -1442,7 +1442,7 @@ struct WorkspaceView: View {
                 Text("Track recommendations").font(.headline)
                 help("Track recommendations", "Uses your measured source loudness and true peak, the current album target and manual offsets. The proposed gain is a constant-level estimate, not a prediction of the processed master.", recommendation: "Apply a quieter target only when you want to trade loudness for headroom. The Mac still verifies the delivered audio.")
             }
-            Text("Fidelity-first estimates · −2 dBTP headroom and +6 dB boost guidance. These are advisory, not enforced engine constraints.").font(.subheadline).foregroundStyle(.secondary)
+            Text("Personalized suggestions for a cleaner master. These estimates are guidance, not settings enforced by the engine.").font(.body).foregroundStyle(.secondary)
             if model.tracks.isEmpty {
                 Text("Import tracks in Workspace to get recommendations.").font(.subheadline).foregroundStyle(.secondary)
             } else {
@@ -1454,7 +1454,7 @@ struct WorkspaceView: View {
                 }
                 ForEach(Array(model.tracks.enumerated()), id: \.element.id) { index, track in
                     trackRecommendation(index: index, track: track, sources: sources)
-                    if index < model.tracks.count - 1 { Divider() }
+
                 }
             }
         }.padding(16).background(masterPanel, in: RoundedRectangle(cornerRadius: 22))
@@ -1465,17 +1465,41 @@ struct WorkspaceView: View {
         let album = model.albumMode && model.tracks.count > 1
         let base: Double? = album ? (sources.count == model.tracks.count ? MasteringGuidance.albumBase(source: source?.lufs_integrated ?? .nan, allSources: sources, target: model.target, limit: model.maxOffset) : nil) : model.target
         VStack(alignment: .leading, spacing: 7) {
-            Text(track.name).font(.subheadline.weight(.semibold)).fixedSize(horizontal: false, vertical: true)
+            Text(track.name).font(.headline).fixedSize(horizontal: false, vertical: true)
             if let base, let advice = MasteringGuidance.advice(source: source?.lufs_integrated, peak: source?.true_peak_db,
                 assigned: MasteringGuidance.assignedTarget(base: base, manualOffset: album ? track.offset : 0)) {
-                Text(advice.direction).font(.headline).foregroundStyle(masterAccent)
-                Text("Source: " + metric(advice.source, " LUFS") + " · Assigned: " + metric(advice.assigned, " LUFS"))
-                    .font(.subheadline).monospacedDigit()
-                Text(String(format: "Requested adjustment: %+.2f dB", advice.requestedGain)).font(.subheadline)
-                Text(String(format: "Suggested adjustment: %+.2f dB", advice.suggestedGain)).font(.subheadline.weight(.semibold))
-                Text(String(format: "Headroom to −2 dBTP: %+.2f dB", advice.headroom)).font(.subheadline).foregroundStyle(.secondary)
-                Text(advice.constrained ? "The source does not have enough headroom, or the boost exceeds the advisory gain cap. Consider a quieter target rather than relying on additional peak compression." : "A simple level change would fit the advisory headroom and boost limits. Processing can change peaks; listen and verify the result.")
-                    .font(.subheadline).foregroundStyle(.secondary)
+                Label(advice.direction, systemImage: advice.suggestedGain < -0.05 ? "speaker.minus.fill" : advice.suggestedGain > 0.05 ? "speaker.plus.fill" : "checkmark.circle")
+                    .font(.headline).foregroundStyle(advice.constrained ? Color.orange : masterAccent)
+                Text(String(format: "%+.2f dB", advice.suggestedGain)).font(.system(.largeTitle, design: .rounded).weight(.semibold)).monospacedDigit()
+                Text(advice.constrained
+                     ? "Your peaks leave too little room for the requested loudness. A quieter target may preserve more detail and avoid heavy limiting."
+                     : advice.suggestedGain < -0.05
+                        ? "This recording is louder than the target. Lowering its volume should leave more room for peaks."
+                        : advice.suggestedGain > 0.05
+                            ? "This recording is quieter than the target. A modest boost fits the available peak headroom."
+                            : "This recording is already close to your target. Little volume adjustment is needed.")
+                    .font(.body).fixedSize(horizontal: false, vertical: true)
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 16) {
+                        recommendationValue("Current", advice.source)
+                        Divider().frame(height: 42)
+                        recommendationValue("Your target", advice.assigned)
+                        Divider().frame(height: 42)
+                        recommendationValue("Suggested", advice.suggestedTarget)
+                    }
+                    VStack(alignment: .leading, spacing: 10) {
+                        recommendationValue("Current", advice.source)
+                        recommendationValue("Your target", advice.assigned)
+                        recommendationValue("Suggested", advice.suggestedTarget)
+                    }
+                }.padding(.vertical, 8)
+                DisclosureGroup("Technical details") {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text(String(format: "Requested gain: %+.2f dB", advice.requestedGain))
+                        Text(String(format: "Headroom to −2 dBTP: %+.2f dB", advice.headroom))
+                        Text("Advisory gain cap: +6 dB. A constant-level estimate; mastering may change peaks. Listen and verify the delivered audio.")
+                    }.font(.body).foregroundStyle(.secondary).padding(.top, 7)
+                }.font(.body)
                 if advice.constrained {
                     if album, let offset = MasteringGuidance.applicableValue(advice.suggestedTarget - base, step: 0.25, range: MasteringGuidance.manualRange),
                        MasteringGuidance.targetRange.contains(advice.suggestedTarget),
@@ -1494,7 +1518,14 @@ struct WorkspaceView: View {
             } else {
                 Text("Source loudness and true peak (and all album analyses in album mode) are required.").font(.subheadline).foregroundStyle(.secondary)
             }
-        }
+        }.padding(16).background(.thinMaterial, in: RoundedRectangle(cornerRadius: 18))
+    }
+
+    private func recommendationValue(_ label: String, _ value: Double) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text(label).font(.subheadline).foregroundStyle(.secondary)
+            Text(metric(value, " LUFS")).font(.body.weight(.semibold)).monospacedDigit()
+        }.frame(maxWidth: .infinity, alignment: .leading)
     }
 
     private var jobCard: some View {
@@ -1510,6 +1541,16 @@ struct WorkspaceView: View {
                 }
                 if model.busy, let status = model.status, status.state == "uploading", status.expected > 0 {
                     ProgressView(value: Double(status.uploaded), total: Double(status.expected)).tint(cyan)
+                } else if model.busy, let status = model.status, status.state == "running",
+                          let completed = status.progress_completed, let total = status.progress_total, total > 0 {
+                    let fraction = min(1.0, max(0.0, Double(completed) / Double(total)))
+                    ProgressView(value: fraction).tint(cyan)
+                    HStack {
+                        Text("Work completed")
+                        Spacer()
+                        Text(fraction.formatted(.percent.precision(.fractionLength(0)))).monospacedDigit()
+                    }.font(.subheadline).foregroundStyle(.secondary)
+                    Text("Each stage may take a different amount of time.").font(.caption).foregroundStyle(.secondary)
                 }
                 if !model.busy && !model.importing && (model.status?.terminal != true || model.previewPending) && model.locked {
                     Button("Resume status") { model.resume() }
@@ -2220,7 +2261,7 @@ private struct SettingsScreen: View {
                         Spacer()
                     }.padding().navigationTitle("About")
                 }
-                LabeledContent("Version", value: Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.2.5")
+                LabeledContent("Version", value: Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.2.6")
                 LabeledContent("Build", value: Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "7")
                 Button(action: replay) { Label("Replay Introduction", systemImage: "sparkles") }
             }
