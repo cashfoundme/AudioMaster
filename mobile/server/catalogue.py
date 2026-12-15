@@ -543,6 +543,26 @@ class Catalogue:
                 if not isinstance(value, str) or len(value) > (240 if field == "title" else 4000) or (field == "title" and not value.strip()):
                     raise CatalogueError(400, "Invalid track metadata")
                 draft["track_metadata"].setdefault(key, {})[field] = value.strip()
+            elif action == "set_projects":
+                ids = data.get("project_ids")
+                if (not isinstance(key, str) or key not in draft["files"] or
+                    not isinstance(ids, list) or len(ids) > MAX_RELEASES or
+                    any(not isinstance(r, str) or r not in lookup or lookup[r]["kind"] == "folder" for r in ids) or
+                    len(set(ids)) != len(ids)):
+                    raise CatalogueError(400, "Invalid project membership")
+                selected = set(ids)
+                # One revision-checked transaction; keep every other track and its order.
+                for release in releases:
+                    if release["kind"] == "folder":
+                        continue
+                    tracks = release["track_ids"]
+                    if release["id"] in selected:
+                        if key not in tracks:
+                            if len(tracks) >= 500:
+                                raise CatalogueError(413, "Track limit reached")
+                            tracks.append(key)
+                    elif key in tracks:
+                        tracks.remove(key)
             elif action == "import_releases":
                 imported = data.get("imports")
                 if not isinstance(imported, list) or not 1 <= len(imported) <= 50:

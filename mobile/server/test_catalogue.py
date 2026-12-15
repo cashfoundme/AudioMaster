@@ -94,6 +94,32 @@ class CatalogueTests(unittest.TestCase):
         self.edit("remove", id=ep)
         self.assertEqual(len(list(self.original.glob("*.wav"))), 2)
 
+    def test_project_membership_atomic_and_preserves_order(self):
+        for name in ("a.wav", "b.wav", "c.wav"):
+            self.audio(name, self.original)
+        self.scan()
+        ids = [t["id"] for t in self.catalogue.snapshot()["tracks"]]
+        a, b, c = ids
+        for name, kind in (("EP", "ep"), ("Album", "album"), ("Folder", "folder")):
+            self.edit("create", title=name, kind=kind)
+        ep, album, folder = [r["id"] for r in self.catalogue.snapshot()["releases"]]
+        self.edit("tracks", id=ep, track_ids=[b, a, c])
+        self.edit("tracks", id=album, track_ids=[c, b])
+        self.edit("set_projects", id=a, project_ids=[album])
+        releases = {r["id"]: r["track_ids"] for r in self.catalogue.snapshot()["releases"]}
+        self.assertEqual(releases, {ep: [b, c], album: [c, b, a], folder: []})
+        revision = self.catalogue.snapshot()["revision"]
+        for invalid in ([folder], [album, album], ["missing"], [None]):
+            with self.assertRaises(CatalogueError):
+                self.edit("set_projects", id=a, project_ids=invalid)
+        self.assertEqual(self.catalogue.snapshot()["revision"], revision)
+        with self.assertRaises(CatalogueError):
+            self.catalogue.edit(dict(action="set_projects", revision=revision-1, id=a, project_ids=[]))
+        restored = Catalogue(self.original, self.mastered, self.state)
+        self.assertEqual({r["id"]: r["track_ids"] for r in restored.snapshot()["releases"]}, releases)
+        self.edit("set_projects", id=a, project_ids=[])
+        self.assertEqual(self.catalogue.snapshot()["releases"][1]["track_ids"], [c, b])
+
     def test_symlink_and_changed_file_rejected(self):
         path = self.audio("source.wav", self.original)
         (self.original / "link.wav").symlink_to(path)

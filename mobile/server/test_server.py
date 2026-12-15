@@ -128,6 +128,12 @@ class ContractTests(unittest.TestCase):
         self.rejected(404, "/library/audio/" + "x"*32)
         edit = self.request("/library/edit", "POST", {"action": "create", "revision": data["revision"], "title": "EP", "kind": "ep"})
         self.assertEqual(edit["releases"][0]["title"], "EP")
+        project = edit["releases"][0]["id"]
+        membership = {"action": "set_projects", "revision": edit["revision"], "id": data["tracks"][0]["id"], "project_ids": [project]}
+        self.rejected(401, "/library/edit", "POST", membership, token="invalid")
+        edit = self.request("/library/edit", "POST", membership)
+        self.assertEqual(edit["releases"][0]["track_ids"], [data["tracks"][0]["id"]])
+        self.rejected(409, "/library/edit", "POST", membership)
         self.rejected(401, "/library/auto-match", "POST", b"", token="bad")
         matching = self.request("/library/auto-match", "POST", b"")
         self.assertTrue(matching["matching"])
