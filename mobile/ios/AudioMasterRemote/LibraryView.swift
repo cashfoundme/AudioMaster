@@ -83,6 +83,7 @@ struct LibraryEdit: Encodable {
     var imports: [ReleaseImport]? = nil
 }
 
+private let playbackAccent = Color(red: 0.57, green: 0.96, blue: 0.61)
 private let libraryAccent = Color(red: 0.22, green: 0.74, blue: 0.89)
 private let librarySurface = Color(red: 0.075, green: 0.10, blue: 0.17)
 private let libraryBackground = Color(red: 0.025, green: 0.04, blue: 0.08)
@@ -125,7 +126,12 @@ private final class LibraryModel: NSObject, ObservableObject, AVAudioPlayerDeleg
         let name = outputs.map(\.portName).joined(separator: " · ")
         routeName = name.isEmpty ? "Audio output" : name
         switch outputs.first?.portType {
-        case .some(.bluetoothA2DP), .some(.bluetoothLE), .some(.bluetoothHFP): routeIcon = "headphones"
+        case .some(.bluetoothA2DP), .some(.bluetoothLE), .some(.bluetoothHFP):
+            let device = name.lowercased().filter { $0.isLetter }
+            if device.contains("airpodspro") { routeIcon = "airpodspro" }
+            else if device.contains("airpodsmax") { routeIcon = "airpodsmax" }
+            else if device.contains("airpods") { routeIcon = "airpods" }
+            else { routeIcon = "headphones" }
         case .some(.headphones): routeIcon = "headphones"
         case .some(.airPlay): routeIcon = "airplay.audio"
         case .some(.carAudio): routeIcon = "car"
@@ -168,7 +174,48 @@ private final class LibraryModel: NSObject, ObservableObject, AVAudioPlayerDeleg
     private var key = ""
     private var generation = UUID()
     @Published private(set) var queue: [LibraryTrack] = []
-    @Published var repeatOne = false
+    enum Loop: String { case off = "Off", all = "All", one = "One" }
+    @Published private(set) var loop: Loop = .off
+    @Published private(set) var shuffleOn = false
+    @Published private(set) var sleepUntil: Date?
+    @Published private(set) var stopAfterTrack = false
+    private var sleeper: Task<Void, Never>?
+    private var originalOrder: [String] = []
+    var canAdvance: Bool { upcoming.contains(where: \.available) || (loop == .all && queue.contains(where: \.available)) }
+    func cycleLoop() {
+        loop = loop == .off ? .all : (loop == .all ? .one : .off)
+        refreshRemoteCommands()
+    }
+    func toggleShuffle() {
+        var values = upcoming
+        if shuffleOn {
+            let ranks = Dictionary(originalOrder.enumerated().map { ($0.element, $0.offset) }, uniquingKeysWith: { first, _ in first })
+            values.sort { ranks[$0.id, default: Int.max] < ranks[$1.id, default: Int.max] }
+            originalOrder = []
+        } else {
+            guard values.count > 1 else { return }
+            originalOrder = values.map(\.id)
+            values.shuffle()
+            if values.map(\.id) == originalOrder { values.swapAt(0, 1) }
+        }
+        shuffleOn.toggle()
+        replaceUpcoming(values)
+    }
+    func setSleep(_ minutes: Int) {
+        sleeper?.cancel()
+        sleeper = nil
+        stopAfterTrack = minutes == -1
+        sleepUntil = nil
+        guard minutes > 0 else { return }
+        sleepUntil = Date().addingTimeInterval(Double(minutes * 60))
+        sleeper = Task { [weak self] in
+            do { try await Task.sleep(for: .seconds(minutes * 60)) } catch { return }
+            guard let self, !Task.isCancelled else { return }
+            self.sleepUntil = nil
+            self.pauseForSystem()
+            if self.loading { self.stop() }
+        }
+    }
     func enqueue(_ track: LibraryTrack, next: Bool) {
         queue.removeAll { $0.id == track.id && $0.id != current?.id }
         guard track.id != current?.id else { return }
@@ -299,9 +346,9 @@ private final class LibraryModel: NSObject, ObservableObject, AVAudioPlayerDeleg
     }
 
     func play(_ track: LibraryTrack, master: Bool, api: RemoteAPI, queue tracks: [LibraryTrack]? = nil, resume: Double = 0) {
-        if let tracks { queue = tracks }
+        if let tracks { queue = tracks; shuffleOn = false; originalOrder = [] }
         // Maintain an actual queue even when starting a single song or changing versions.
-        if !queue.contains(where: { $0.id == track.id }) { queue = [track] }
+        if !queue.contains(where: { $0.id == track.id }) { queue = [track]; shuffleOn = false; originalOrder = [] }
         playbackTask?.cancel()
         endTransferTask()
         let cached = prefetched.flatMap { $0.trackID == track.id && $0.master == master ? $0.url : nil }
@@ -495,6 +542,7 @@ private final class LibraryModel: NSObject, ObservableObject, AVAudioPlayerDeleg
         playing = false
         position = 0
         length = 0
+        setSleep(0); shuffleOn = false; originalOrder = []; loop = .off
         queue = []
         playbackAPI = nil
         removeRemoteCommands()
@@ -606,11 +654,16 @@ private final class LibraryModel: NSObject, ObservableObject, AVAudioPlayerDeleg
             playbackFailed(RemoteError(message: "Audio playback ended with a decoding error."))
             return
         }
-        if repeatOne {
+        if stopAfterTrack || (sleepUntil.map { $0 <= Date() } ?? false) {
+            setSleep(0)
+            playing = false
+            position = length
+            cancelPrefetch()
+        } else if loop == .one {
             ended.currentTime = 0
             position = 0
             playing = ended.play()
-        } else if upcoming.contains(where: \.available), let api = playbackAPI {
+        } else if canAdvance, let api = playbackAPI {
             step(1, api: api)
             return
         } else {
@@ -635,7 +688,9 @@ private final class LibraryModel: NSObject, ObservableObject, AVAudioPlayerDeleg
     }
 
     func step(_ delta: Int, api: RemoteAPI) {
-        guard let track = LibraryQueueOrder.adjacent(queue, current: current?.id, direction: delta, available: \.available) else { return }
+        let adjacent = LibraryQueueOrder.adjacent(queue, current: current?.id, direction: delta, available: \.available)
+        let wrap = delta > 0 && loop == .all ? queue.first(where: \.available) : nil
+        guard let track = adjacent ?? wrap else { return }
         play(track, master: currentMaster && track.master_id != nil, api: api)
     }
 
@@ -678,7 +733,7 @@ private final class LibraryModel: NSObject, ObservableObject, AVAudioPlayerDeleg
         center.pauseCommand.isEnabled = ready && playing
         center.togglePlayPauseCommand.isEnabled = ready
         center.changePlaybackPositionCommand.isEnabled = ready
-        center.nextTrackCommand.isEnabled = ready && upcoming.contains(where: \.available)
+        center.nextTrackCommand.isEnabled = ready && canAdvance
         center.previousTrackCommand.isEnabled = ready
     }
 
@@ -770,6 +825,8 @@ struct LibraryView: View {
     @State private var coverRelease: String?
     @State private var shareAudio: URL?
     @State private var showQueue = false
+    @State private var queueHeight: PresentationDetent = .fraction(0.64)
+    @State private var showWaveform = false
     @State private var queueEditing: EditMode = .inactive
     @State private var matchSearch = ""
     @State private var edgeStartCount: Int?
@@ -1279,7 +1336,7 @@ struct LibraryView: View {
                     if track.master_id != nil {
                         Button("Play matched master", systemImage: "waveform") { afterTrackActions { play(track, master: true, queue: target.queue) } }.disabled(!model.online)
                     }
-                    Button("Play next", systemImage: "text.line.first.and.arrowtriangle.forward") { afterTrackActions { model.enqueue(track, next: true) } }.disabled(model.current == nil || !track.available)
+                    Button("Play next", systemImage: "list.bullet") { afterTrackActions { model.enqueue(track, next: true) } }.disabled(model.current == nil || !track.available)
                     Button("Add to queue", systemImage: "list.bullet") { afterTrackActions { model.enqueue(track, next: false) } }.disabled(model.current == nil || !track.available)
                 }
                 Section("Track") {
@@ -1467,25 +1524,22 @@ struct LibraryView: View {
 
     private func projectMembership(_ track: LibraryTrack) -> some View {
         return ProjectMembershipView(track: track, releases: releases, initial: Set(memberships(track).map(\.id)),
-                                     revision: model.snapshot?.revision ?? -1) { selected, revision in
+                                     revision: model.snapshot?.revision ?? -1) { selected, revision, name, kind in
             guard let api, canEdit else { return false }
-            let saved = await model.edit(api, LibraryEdit(revision: revision, action: "set_projects",
-                                                          id: track.id, project_ids: selected.sorted()))
+            let saved = await model.edit(api, LibraryEdit(revision: revision, action: name == nil ? "set_projects" : "create_and_save",
+                                                          id: track.id, title: name, kind: kind, project_ids: selected.sorted()))
             if !saved { model.error = nil; await model.fetch(api) }
             return saved
         }
-        .presentationDetents([.medium, .large])
-        .presentationDragIndicator(.visible)
-        .presentationBackground(.regularMaterial)
         .preferredColorScheme(.dark)
     }
 
     private func projectButton(_ track: LibraryTrack, action: @escaping () -> Void) -> some View {
         let count = memberships(track).count
         return Button(action: action) {
-            Image(systemName: count > 0 ? "bookmark.fill" : "bookmark")
+            Image(systemName: count > 0 ? "checkmark.circle.fill" : "plus.circle")
                 .font(.title3.weight(.medium))
-                .foregroundStyle(count > 0 ? libraryAccent : Color.primary)
+                .foregroundStyle(count > 0 ? playbackAccent : Color.primary)
                 .frame(width: 44, height: 44)
                 .contentShape(Rectangle())
         }
@@ -1500,42 +1554,44 @@ struct LibraryView: View {
         return model.current?.artist.isEmpty == false ? model.current?.artist ?? "" : (model.currentMaster ? "Matched master" : "Original recording")
     }
 
+    private var outputButton: some View {
+        Image(systemName: model.routeIcon).font(.title2.weight(.medium)).foregroundStyle(playbackAccent)
+            .frame(width: 44, height: 44).accessibilityHidden(true)
+            .overlay { LibraryRoutePicker().frame(width: 44, height: 44) }
+    }
+
     private var miniPlayer: some View {
-        VStack(spacing: 4) {
-            HStack(spacing: 5) {
+        VStack(spacing: 3) {
+            HStack(spacing: 0) {
                 Button { expandedPlayer = true } label: {
                     HStack(spacing: 10) {
-                        playerArtwork.frame(width: 50, height: 50)
-                            .accessibilityHidden(true)
-                        VStack(alignment: .leading, spacing: 3) {
-                            Text(model.current?.title ?? "").font(.subheadline.weight(.semibold)).lineLimit(1)
-                            Text(playbackSubtitle).font(.caption).foregroundStyle(.secondary).lineLimit(1)
-                            Label(model.routeName, systemImage: model.routeIcon)
-                                .font(.caption.weight(.medium)).foregroundStyle(libraryAccent).lineLimit(1)
-                        }
-                        .frame(maxWidth: .infinity, alignment: .leading)
+                        playerArtwork.frame(width: 44, height: 44)
+                        VStack(alignment: .leading, spacing: 4) {
+                            HStack(spacing: 4) {
+                                Text(model.current?.title ?? "").fontWeight(.semibold).layoutPriority(1)
+                                if let artist = model.current?.artist, !artist.isEmpty {
+                                    Text("· " + artist).foregroundStyle(.secondary)
+                                }
+                            }.font(.subheadline).lineLimit(1)
+                            Text(model.routeName).font(.caption.weight(.medium)).foregroundStyle(playbackAccent).lineLimit(1)
+                        }.frame(maxWidth: .infinity, alignment: .leading)
                     }.contentShape(Rectangle())
-                }.buttonStyle(.plain)
-                    .matchedTransitionSource(id: "library-player", in: playerTransition)
-                    .accessibilityHint("Opens now playing")
-                LibraryRoutePicker().frame(width: 44, height: 44)
+                }.buttonStyle(.plain).matchedTransitionSource(id: "library-player", in: playerTransition)
+                outputButton
                 if let track = model.current { projectButton(track) { assignTrack = track } }
                 if model.loading { ProgressView().frame(width: 44, height: 44) }
                 else {
                     Button { model.toggle() } label: {
-                        Image(systemName: model.playing ? "pause.fill" : "play.fill")
-                            .font(.title2.weight(.semibold)).frame(width: 44, height: 44).contentShape(Rectangle())
-                    }.buttonStyle(.plain).accessibilityLabel(model.playing ? "Pause" : "Play").disabled(model.player == nil)
+                        Image(systemName: model.playing ? "pause.fill" : "play.fill").font(.title2).frame(width: 44, height: 44)
+                    }.buttonStyle(.plain).disabled(model.player == nil).accessibilityLabel(model.playing ? "Pause" : "Play")
                 }
             }
-            MiniLibraryProgress(progress: model.progress, length: model.length)
-        }
-        .padding(.horizontal, 12).padding(.vertical, 9)
+            MiniLibraryProgress(progress: model.progress, length: model.length).padding(.horizontal, 9)
+        }.padding(.horizontal, 9).padding(.top, 8).padding(.bottom, 4)
         .background {
             LibraryArtworkBackdrop(image: activeArt, colors: activePalette, playing: model.playing && !expandedPlayer && scenePhase == .active, compact: true)
-                .clipShape(RoundedRectangle(cornerRadius: 24))
-        }
-        .glassEffect(.clear, in: RoundedRectangle(cornerRadius: 24))
+                .clipShape(RoundedRectangle(cornerRadius: 23))
+        }.glassEffect(.clear, in: RoundedRectangle(cornerRadius: 23))
         .task(id: projectCover) {
             projectImage = nil
             projectColors = LibraryArtworkPalette.fallback
@@ -1544,95 +1600,112 @@ struct LibraryView: View {
                 projectImage = image
                 projectColors = LibraryArtworkPalette.colors(from: cg)
             }
-        }
-        .padding(.horizontal, 12).padding(.bottom, 5)
+        }.padding(.horizontal, 10).padding(.bottom, 5)
+    }
+
+    private var playerMenu: some View {
+        Menu {
+            if let current = model.current {
+                Button("Saved in", systemImage: "checkmark.circle") { playerProjects = current }.disabled(!canEdit)
+                if current.master_id != nil {
+                    Button(model.currentMaster ? "Play original" : "Play mastered", systemImage: "waveform") {
+                        if let api { model.play(current, master: !model.currentMaster, api: api, resume: model.position) }
+                    }.disabled(!model.online || model.loading)
+                }
+                Button("Share audio", systemImage: "square.and.arrow.up") {
+                    expandedPlayer = false
+                    exportTrack(current, master: model.currentMaster)
+                }.disabled(downloadInProgress || !model.online)
+            }
+        } label: {
+            Image(systemName: "ellipsis").frame(width: 38, height: 38)
+        }.buttonStyle(.glass).buttonBorderShape(.circle).accessibilityLabel("Track options")
+    }
+
+    private func shuffleButton(_ caption: Bool) -> some View {
+        Button { model.toggleShuffle() } label: {
+            VStack(spacing: 5) {
+                Image(systemName: "shuffle").font(.title3)
+                if caption { Text("Shuffle").font(.caption) }
+            }.foregroundStyle(model.shuffleOn ? playbackAccent : Color.white)
+                .frame(maxWidth: .infinity, minHeight: caption ? 54 : 44)
+        }.disabled(!model.shuffleOn && model.upcoming.count < 2)
+        .accessibilityLabel("Shuffle").accessibilityValue(model.shuffleOn ? "On" : "Off")
+    }
+
+    private func repeatButton(_ caption: Bool) -> some View {
+        Button { model.cycleLoop() } label: {
+            VStack(spacing: 5) {
+                Image(systemName: model.loop == .one ? "repeat.1" : "repeat").font(.title3)
+                if caption { Text(model.loop == .one ? "Repeat one" : "Repeat").font(.caption) }
+            }.foregroundStyle(model.loop == .off ? Color.white : playbackAccent)
+                .frame(maxWidth: .infinity, minHeight: caption ? 54 : 44)
+        }.accessibilityLabel("Repeat").accessibilityValue(model.loop.rawValue)
+    }
+
+    private var transport: some View {
+        HStack(spacing: 4) {
+            shuffleButton(false)
+            Button { if let api { model.previous(api: api) } } label: {
+                Image(systemName: "backward.fill").font(.title).frame(maxWidth: .infinity, minHeight: 48)
+            }.disabled(model.player == nil || model.loading).accessibilityLabel("Previous")
+            Button { model.toggle() } label: {
+                Image(systemName: model.playing ? "pause.fill" : "play.fill").font(.system(size: 36, weight: .bold))
+                    .frame(width: 66, height: 62)
+            }.disabled(model.player == nil).accessibilityLabel(model.playing ? "Pause" : "Play")
+            Button { if let api { model.step(1, api: api) } } label: {
+                Image(systemName: "forward.fill").font(.title).frame(maxWidth: .infinity, minHeight: 48)
+            }.disabled(!model.canAdvance || model.loading).accessibilityLabel("Next")
+            repeatButton(false)
+        }.buttonStyle(.plain)
     }
 
     private var fullPlayer: some View {
-        ScrollView {
-            VStack(spacing: 20) {
-                HStack {
-                    Button { expandedPlayer = false } label: {
-                        Image(systemName: "chevron.down").font(.title3).frame(width: 44, height: 44)
-                    }.buttonStyle(.glass).buttonBorderShape(.circle).accessibilityLabel("Close player")
-                    Spacer()
-                    VStack(spacing: 2) {
-                        Text("Now playing").font(.headline)
-                        Text(model.currentMaster ? "Matched master" : "Source audio")
-                            .font(.caption).foregroundStyle(.secondary)
+        GeometryReader { screen in
+            ScrollView {
+                VStack(spacing: 12) {
+                    HStack {
+                        Button { expandedPlayer = false } label: {
+                            Image(systemName: "chevron.down").frame(width: 38, height: 38)
+                        }.buttonStyle(.glass).buttonBorderShape(.circle).accessibilityLabel("Close player")
+                        Spacer()
+                        Text(releases.first { $0.track_ids.contains(model.current?.id ?? "") }?.title ?? "Library")
+                            .font(.subheadline.weight(.semibold)).lineLimit(1)
+                        Spacer()
+                        playerMenu
                     }
-                    Spacer()
-                    Button { showQueue.toggle() } label: {
-                        Image(systemName: "list.bullet").font(.title3).frame(width: 44, height: 44)
-                    }.buttonStyle(.glass).buttonBorderShape(.circle).accessibilityLabel("Playback queue")
-                }
-                playerArtwork
-                    .frame(maxWidth: 344)
-                    .aspectRatio(1, contentMode: .fit)
-                    .shadow(color: .black.opacity(0.35), radius: 18, y: 12)
-                    .accessibilityHidden(true)
-                HStack(alignment: .center, spacing: 12) {
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text(model.current?.title ?? "").font(.title2.bold())
-                        Text(playbackSubtitle).font(.body).foregroundStyle(.secondary)
-                    }.frame(maxWidth: .infinity, alignment: .leading)
-                    if let track = model.current { projectButton(track) { playerProjects = track } }
-                }
-                LibraryPlaybackTimeline(model: model, progress: model.progress)
-                HStack(spacing: 8) {
-                    Button { model.repeatOne.toggle() } label: {
-                        Image(systemName: "repeat.1").font(.body.weight(.semibold))
-                            .foregroundStyle(model.repeatOne ? libraryAccent : Color.secondary)
-                            .frame(width: 44, height: 44)
-                    }.accessibilityLabel("Repeat track").accessibilityValue(model.repeatOne ? "On" : "Off")
-                    Spacer(minLength: 0)
-                    Button { if let api { model.previous(api: api) } } label: {
-                        Image(systemName: "backward.end.fill").font(.title2).frame(minWidth: 44, minHeight: 44)
-                    }.accessibilityLabel("Previous").disabled(model.player == nil || model.loading)
-                    Button { model.toggle() } label: {
-                        Image(systemName: model.playing ? "pause.fill" : "play.fill")
-                            .font(.system(size: 28, weight: .semibold))
-                            .frame(width: 70, height: 70)
-                            .foregroundStyle(Color.black)
-                            .background(libraryAccent, in: Circle())
-                    }.accessibilityLabel(model.playing ? "Pause" : "Play").disabled(model.player == nil)
-                    Button { if let api { model.step(1, api: api) } } label: {
-                        Image(systemName: "forward.end.fill").font(.title2).frame(minWidth: 44, minHeight: 44)
-                    }.accessibilityLabel("Next").disabled(!model.upcoming.contains(where: \.available) || model.loading)
-                    Spacer(minLength: 0)
-                    if let current = model.current {
-                        Button {
-                            expandedPlayer = false
-                            exportTrack(current, master: model.currentMaster)
-                        } label: {
-                            Image(systemName: "square.and.arrow.up").font(.body.weight(.semibold))
-                                .frame(width: 44, height: 44)
-                        }.accessibilityLabel("Share audio").disabled(downloadInProgress || !model.online)
+                    Spacer(minLength: 4)
+                    playerArtwork.aspectRatio(1, contentMode: .fit)
+                        .frame(maxWidth: min(430, max(190, screen.size.height * 0.49)))
+                        .shadow(color: .black.opacity(0.36), radius: 20, y: 12)
+                    Spacer(minLength: 6)
+                    HStack {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(model.current?.title ?? "").font(.title2.bold()).lineLimit(2)
+                            Text(playbackSubtitle).foregroundStyle(.secondary).lineLimit(1)
+                            if model.current?.master_id != nil {
+                                Text(model.currentMaster ? "Mastered" : "Original").font(.caption.weight(.medium)).foregroundStyle(playbackAccent)
+                            }
+                        }.frame(maxWidth: .infinity, alignment: .leading)
+                        if let track = model.current { projectButton(track) { playerProjects = track } }
                     }
-                }.buttonStyle(.plain)
-                HStack(spacing: 10) {
-                    Image(systemName: model.routeIcon).font(.title3).foregroundStyle(libraryAccent)
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text("Playing on").font(.caption).foregroundStyle(.secondary)
-                        Text(model.routeName).font(.subheadline.weight(.semibold))
-                    }.frame(maxWidth: .infinity, alignment: .leading)
-                    LibraryRoutePicker().frame(width: 44, height: 44)
-                }.padding(12).glassEffect(.regular, in: RoundedRectangle(cornerRadius: 20))
-                if let current = model.current, current.master_id != nil {
-                    HStack(spacing: 12) {
-                        Button("Original") { if let api { model.play(current, master: false, api: api, resume: model.position) } }
-                            .buttonStyle(.bordered).tint(!model.currentMaster ? libraryAccent : .secondary)
-                            .disabled(!model.online || !model.currentMaster || model.loading)
-                        Button("Mastered") { if let api { model.play(current, master: true, api: api, resume: model.position) } }
-                            .buttonStyle(.bordered).tint(model.currentMaster ? libraryAccent : .secondary)
-                            .disabled(!model.online || model.currentMaster || model.loading)
-                    }
-                    Text("Library uses original playback levels. Use Master for level-matched A/B.")
-                        .font(.subheadline).foregroundStyle(.secondary).multilineTextAlignment(.center)
-                }
-                if model.loading { ProgressView("Preparing audio…") }
-            }.padding(22).frame(maxWidth: 640).frame(maxWidth: .infinity)
-        }
+                    LibraryPlaybackTimeline(model: model, progress: model.progress, showWaveform: showWaveform).tint(.white)
+                    transport
+                    HStack {
+                        Button { showWaveform.toggle() } label: {
+                            Image(systemName: "waveform").foregroundStyle(showWaveform ? playbackAccent : Color.white).frame(width: 44, height: 44)
+                        }.accessibilityLabel("Toggle waveform").disabled(model.waveform == nil)
+                        Spacer()
+                        outputButton
+                        Spacer()
+                        Button { showQueue = true } label: {
+                            Image(systemName: "list.bullet").frame(width: 44, height: 44)
+                        }.accessibilityLabel("Playback queue")
+                    }.font(.title3).buttonStyle(.plain).padding(.horizontal, 22)
+                }.padding(.horizontal, 23).padding(.vertical, 8)
+                    .frame(maxWidth: 580, minHeight: screen.size.height).frame(maxWidth: .infinity)
+            }.scrollIndicators(.hidden)
+        }.foregroundStyle(.white).tint(.white)
         .background {
             LibraryArtworkBackdrop(image: activeArt, colors: activePalette, playing: model.playing && scenePhase == .active, compact: false)
                 .ignoresSafeArea()
@@ -1643,16 +1716,49 @@ struct LibraryView: View {
         .onDisappear { model.endScrub() }
     }
 
+    private var queueControls: some View {
+        HStack(spacing: 8) {
+            shuffleButton(true).glassEffect(.regular, in: RoundedRectangle(cornerRadius: 17))
+            repeatButton(true).glassEffect(.regular, in: RoundedRectangle(cornerRadius: 17))
+            Menu {
+                ForEach([5, 10, 15, 30, 45, 60], id: \.self) { minutes in
+                    Button("\(minutes) minutes") { model.setSleep(minutes) }
+                }
+                Button("End of track") { model.setSleep(-1) }
+                Button("Off") { model.setSleep(0) }
+            } label: {
+                VStack(spacing: 5) {
+                    Image(systemName: "timer").font(.title3)
+                    if let end = model.sleepUntil { Text(end, style: .timer).font(.caption.monospacedDigit()) }
+                    else { Text(model.stopAfterTrack ? "Track end" : "Timer").font(.caption) }
+                }.foregroundStyle(model.sleepUntil != nil || model.stopAfterTrack ? playbackAccent : Color.white)
+                    .frame(maxWidth: .infinity, minHeight: 54)
+            }.glassEffect(.regular, in: RoundedRectangle(cornerRadius: 17))
+        }.buttonStyle(.plain).padding(.horizontal, 20).padding(.vertical, 10)
+    }
+
+    @ViewBuilder private func queueCover(_ track: LibraryTrack) -> some View {
+        if let bytes = memberships(track).compactMap(\.cover).first,
+           let data = Data(base64Encoded: bytes), let cover = UIImage(data: data) {
+            Image(uiImage: cover).resizable().scaledToFill().frame(width: 46, height: 46)
+                .clipShape(RoundedRectangle(cornerRadius: 7))
+        } else {
+            Image(systemName: "music.note").foregroundStyle(.secondary)
+                .frame(width: 46, height: 46).background(Color.white.opacity(0.09), in: RoundedRectangle(cornerRadius: 7))
+        }
+    }
+
     private var playerQueue: some View {
         NavigationStack {
             List {
                 if let track = model.current {
-                    Section("Now playing") {
+                    Section {
+                        Label(model.routeName, systemImage: model.routeIcon).font(.caption.weight(.semibold)).foregroundStyle(playbackAccent).listRowBackground(Color.clear).listRowSeparator(.hidden)
                         HStack(spacing: 12) {
                             playerArtwork.frame(width: 52, height: 52)
                                 .accessibilityHidden(true)
                             VStack(alignment: .leading, spacing: 4) {
-                                Text(track.title).font(.headline).foregroundStyle(libraryAccent)
+                                Text(track.title).font(.headline).foregroundStyle(playbackAccent)
                                 Text(track.artist.isEmpty ? (model.currentMaster ? "Matched master" : "Original recording") : track.artist)
                                     .font(.subheadline).foregroundStyle(.secondary)
                             }
@@ -1679,10 +1785,8 @@ struct LibraryView: View {
                             }
                         } label: {
                             HStack(spacing: 12) {
-                                Image(systemName: "music.note")
-                                    .foregroundStyle(libraryAccent)
-                                    .frame(width: 48, height: 48)
-                                    .background(librarySurface, in: RoundedRectangle(cornerRadius: 8))
+                                queueCover(track)
+                                    .frame(width: 46, height: 46)
                                 VStack(alignment: .leading, spacing: 4) {
                                     Text(track.title).font(.body.weight(.medium)).foregroundStyle(.primary)
                                     Text(track.available ? (track.artist.isEmpty ? "Library track" : track.artist) : "Unavailable")
@@ -1710,14 +1814,15 @@ struct LibraryView: View {
                         if !model.upcoming.isEmpty {
                             Button("Clear") { model.clearUpcoming(); queueEditing = .inactive }
                                 .font(.subheadline.weight(.semibold))
-                                .tint(libraryAccent)
+                                .tint(playbackAccent)
                                 .accessibilityLabel("Clear upcoming tracks")
                         }
                     }
                 }
             }
             .scrollContentBackground(.hidden)
-            .listStyle(.insetGrouped)
+            .listStyle(.plain)
+            .safeAreaInset(edge: .bottom) { queueControls }
             .background {
                 LinearGradient(colors: [activePalette[0].opacity(0.22), .black.opacity(0.30)], startPoint: .top, endPoint: .bottom)
                     .ignoresSafeArea()
@@ -1729,14 +1834,14 @@ struct LibraryView: View {
                 ToolbarItem(placement: .confirmationAction) { Button("Done") { showQueue = false } }
             }
         }
-        .presentationDetents([.fraction(0.64), .large])
+        .presentationDetents([.fraction(0.64), .large], selection: $queueHeight)
         .presentationDragIndicator(.visible)
-        .presentationBackground(.ultraThinMaterial)
+        .presentationBackground { PlayerSheetSurface(expanded: queueHeight == .large) }
         .presentationCornerRadius(34)
         .preferredColorScheme(.dark)
-        .tint(libraryAccent)
+        .tint(playbackAccent)
         .environment(\.editMode, $queueEditing)
-        .onDisappear { queueEditing = .inactive }
+        .onDisappear { queueEditing = .inactive; queueHeight = .fraction(0.64) }
     }
 
     @State private var projectImage: UIImage?
@@ -1764,7 +1869,7 @@ struct LibraryView: View {
                             Circle().strokeBorder(.white.opacity(i % 3 == 0 ? 0.12 : 0.05), lineWidth: 0.7)
                                 .padding(side * (0.04 + CGFloat(i) * 0.023))
                         }
-                        Circle().fill(libraryAccent.gradient).frame(width: side * 0.32, height: side * 0.32)
+                        Circle().fill(playbackAccent.gradient).frame(width: side * 0.32, height: side * 0.32)
                         Circle().strokeBorder(.black.opacity(0.35), lineWidth: 1).frame(width: side * 0.26, height: side * 0.26)
                         Circle().fill(.black).frame(width: side * 0.035, height: side * 0.035)
                     }.frame(width: side, height: side)
@@ -1783,7 +1888,7 @@ struct LibraryView: View {
 
 // Sample small, bounded regions of the embedded image only when the track changes.
 private enum LibraryArtworkPalette {
-    static var fallback: [Color] { [libraryAccent, Color(red: 0.33, green: 0.24, blue: 0.62), librarySurface] }
+    static var fallback: [Color] { [Color(white: 0.35), Color(red: 0.32, green: 0.21, blue: 0.29), Color(white: 0.07)] }
 
     static func colors(from image: CGImage) -> [Color] {
         let side = 12
@@ -1861,8 +1966,8 @@ private struct LibraryArtworkBackdrop: View {
 private struct LibraryRoutePicker: UIViewRepresentable {
     func makeUIView(context: Context) -> AVRoutePickerView {
         let picker = AVRoutePickerView()
-        picker.tintColor = UIColor(libraryAccent)
-        picker.activeTintColor = UIColor(libraryAccent)
+        picker.tintColor = .clear
+        picker.activeTintColor = .clear
         picker.prioritizesVideoDevices = false
         picker.accessibilityLabel = "Select audio output"
         return picker
@@ -1880,7 +1985,7 @@ private struct MiniLibraryProgress: View {
             let fraction = length > 0 ? min(1, max(0, progress.position / length)) : 0
             ZStack(alignment: .leading) {
                 Capsule().fill(.white.opacity(0.13))
-                Capsule().fill(libraryAccent)
+                Capsule().fill(.white)
                     .frame(width: geometry.size.width * CGFloat(fraction))
                     .animation(reduceMotion ? nil : .linear(duration: 0.25), value: fraction)
             }
@@ -1888,12 +1993,28 @@ private struct MiniLibraryProgress: View {
     }
 }
 
+private struct PlayerSheetSurface: View {
+    let expanded: Bool
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    var body: some View {
+        Rectangle().fill(.ultraThinMaterial)
+            .overlay { Color(white: 0.075).opacity(expanded || reduceTransparency ? 1 : 0.23) }
+            .animation(.easeInOut(duration: 0.25), value: expanded)
+            .ignoresSafeArea()
+    }
+}
+
 // Single native presentation, with draft changes committed atomically on Save.
 private struct ProjectMembershipView: View {
     @State private var projectQuery = ""
+    @State private var height: PresentationDetent = .fraction(0.48)
+    @State private var creating = false
+    @State private var newName = ""
+    @State private var newKind = "ep"
+    @State private var category = "all"
     let track: LibraryTrack
     let releases: [LibraryRelease]
-    let save: ([String], Int) async -> Bool
+    let save: ([String], Int, String?, String?) async -> Bool
     @State private var selected: Set<String>
     @State private var baseRevision: Int
     @State private var saving = false
@@ -1901,7 +2022,7 @@ private struct ProjectMembershipView: View {
     @Environment(\.dismiss) private var dismiss
 
     init(track: LibraryTrack, releases: [LibraryRelease], initial: Set<String>, revision: Int,
-         save: @escaping ([String], Int) async -> Bool) {
+         save: @escaping ([String], Int, String?, String?) async -> Bool) {
         self.track = track
         self.releases = releases
         self.save = save
@@ -1919,18 +2040,45 @@ private struct ProjectMembershipView: View {
         return names.isEmpty ? release.kind.uppercased() : names.joined(separator: " / ")
     }
 
+    private var visibleProjects: [LibraryRelease] {
+        releases.filter { !$0.folder && (category == "all" || $0.kind == category)
+            && (projectQuery.isEmpty || $0.title.localizedCaseInsensitiveContains(projectQuery)) }
+    }
+
     var body: some View {
         NavigationStack {
             ScrollView {
-                LazyVStack(alignment: .leading, spacing: 16) {
-                    Text(track.title).font(.headline)
-                    Text(selected.isEmpty ? "Not saved in a project" : "Saved in \(selected.count) project\(selected.count == 1 ? "" : "s")")
-                        .font(.subheadline).foregroundStyle(.secondary)
-                    if releases.allSatisfy(\.folder) {
-                        ContentUnavailableView("No projects yet", systemImage: "folder.badge.plus",
-                                               description: Text("Create an album, EP or single in Library first."))
+                LazyVStack(alignment: .leading, spacing: 12) {
+                    HStack {
+                        Text(track.title).font(.headline).lineLimit(1)
+                        Spacer()
+                        Button(creating ? "Discard new" : "New project") {
+                            creating.toggle()
+                            if creating { height = .large }
+                        }.disabled(saving)
                     }
-                    ForEach(releases.filter { !$0.folder && (projectQuery.isEmpty || $0.title.localizedCaseInsensitiveContains(projectQuery)) }) { release in
+                    if creating {
+                        TextField("Project name", text: $newName).textFieldStyle(.roundedBorder)
+                        Picker("Type", selection: $newKind) {
+                            Text("EP").tag("ep")
+                            Text("Album").tag("album")
+                            Text("Single").tag("single")
+                        }.pickerStyle(.segmented)
+                    }
+                    if height == .large {
+                        TextField("Find a project", text: $projectQuery).textFieldStyle(.roundedBorder)
+                        Picker("Projects", selection: $category) {
+                            Text("All").tag("all")
+                            Text("EPs").tag("ep")
+                            Text("Albums").tag("album")
+                            Text("Singles").tag("single")
+                        }.pickerStyle(.segmented)
+                    }
+                    if visibleProjects.isEmpty && !creating {
+                        ContentUnavailableView("No projects found", systemImage: "folder.badge.plus",
+                                               description: Text("Tap New project to create an EP, album or single."))
+                    }
+                    ForEach(visibleProjects) { release in
                         Button {
                             if selected.contains(release.id) { selected.remove(release.id) }
                             else { selected.insert(release.id) }
@@ -1940,20 +2088,20 @@ private struct ProjectMembershipView: View {
                                     Image(uiImage: image).resizable().scaledToFill()
                                         .frame(width: 46, height: 46).clipped().clipShape(RoundedRectangle(cornerRadius: 9))
                                 } else {
-                                    Image(systemName: "music.note.list").foregroundStyle(libraryAccent)
+                                    Image(systemName: "music.note.list").foregroundStyle(playbackAccent)
                                         .frame(width: 46, height: 46)
-                                        .background(librarySurface, in: RoundedRectangle(cornerRadius: 9))
+                                        .background(Color.white.opacity(0.10), in: RoundedRectangle(cornerRadius: 9))
                                 }
                                 VStack(alignment: .leading, spacing: 4) {
                                     Text(release.title).font(.body.weight(.medium))
-                                    Text(folderPath(release)).font(.caption).foregroundStyle(.secondary).lineLimit(2)
+                                    Text(folderPath(release) + " · " + String(release.track_ids.count) + " tracks").font(.caption).foregroundStyle(.secondary).lineLimit(2)
                                 }
                                 Spacer()
                                 Image(systemName: selected.contains(release.id) ? "checkmark.circle.fill" : "circle")
-                                    .font(.title2).foregroundStyle(selected.contains(release.id) ? libraryAccent : Color.secondary)
-                            }.padding(10).contentShape(Rectangle())
+                                    .font(.title2).foregroundStyle(selected.contains(release.id) ? playbackAccent : Color.secondary)
+                            }.padding(.vertical, 4).contentShape(Rectangle())
                         }.buttonStyle(.plain)
-                            .glassEffect(.regular.interactive(), in: RoundedRectangle(cornerRadius: 16))
+
                             .accessibilityLabel(release.title)
                             .accessibilityValue(selected.contains(release.id) ? "Saved" : "Not saved")
                             .disabled(saving || failed)
@@ -1965,8 +2113,8 @@ private struct ProjectMembershipView: View {
                     }
                 }.padding(20)
             }
-            .navigationTitle("Add to projects")
-            .searchable(text: $projectQuery, prompt: "Find a project")
+            .navigationTitle("Saved in")
+            .toolbarBackground(.hidden, for: .navigationBar)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() }.disabled(saving) }
@@ -1974,29 +2122,35 @@ private struct ProjectMembershipView: View {
                     Button {
                         saving = true
                         Task {
-                            let success = await save(selected.sorted(), baseRevision)
+                            let success = await save(selected.sorted(), baseRevision, creating ? newName : nil, creating ? newKind : nil)
                             saving = false
                             if success { dismiss() } else { failed = true }
                         }
                     } label: {
                         if saving { ProgressView() } else { Text("Save").fontWeight(.semibold) }
-                    }.disabled(saving || failed || releases.allSatisfy(\.folder))
+                    }.disabled(saving || failed || (creating ? (newName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || newName.count > 120) : releases.allSatisfy(\.folder)))
                 }
             }
-        }.tint(libraryAccent).interactiveDismissDisabled(saving)
+        }.tint(playbackAccent).interactiveDismissDisabled(saving)
+        .presentationDetents([.fraction(0.48), .large], selection: $height)
+        .presentationDragIndicator(.visible)
+        .presentationCornerRadius(36)
+        .presentationBackground { PlayerSheetSurface(expanded: height == .large) }
+        .onChange(of: height) { _, level in if level != .large { category = "all"; projectQuery = "" } }
     }
 }
 
 private struct LibraryPlaybackTimeline: View {
     @ObservedObject var model: LibraryModel
     @ObservedObject var progress: LibraryPlaybackProgress
+    let showWaveform: Bool
     @State private var sliderDrag = false
     @State private var accessibilitySeekTask: Task<Void, Never>?
     @GestureState private var waveformDrag = false
 
     var body: some View {
         VStack(spacing: 8) {
-            if model.waveform != nil {
+            if showWaveform && model.waveform != nil {
                 GeometryReader { geometry in
                     playbackWaveform.contentShape(Rectangle())
                         .gesture(DragGesture(minimumDistance: 0)
@@ -2026,7 +2180,7 @@ private struct LibraryPlaybackTimeline: View {
                 sliderDrag = editing
                 if editing { model.beginScrub() } else { model.endScrub() }
             }).disabled(model.player == nil).accessibilityLabel("Playback position")
-            HStack { Text(durationText(progress.position)); Spacer(); Text(durationText(model.length)) }.font(.caption.monospacedDigit())
+            HStack { Text(durationText(progress.position)); Spacer(); Text("−" + durationText(max(0, model.length - progress.position))) }.font(.caption.monospacedDigit())
         }.onChange(of: waveformDrag) { _, active in if !active { model.endScrub() } }
             .onDisappear { accessibilitySeekTask?.cancel(); model.endScrub() }
     }
@@ -2039,7 +2193,7 @@ private struct LibraryPlaybackTimeline: View {
             for (i, bin) in wave.bins.enumerated() {
                 let height = max(2, CGFloat(min(1, bin.peak)) * size.height)
                 let rect = CGRect(x: CGFloat(i) * width, y: (size.height-height)/2, width: max(1, width-1), height: height)
-                context.fill(Path(roundedRect: rect, cornerRadius: 1), with: .color(Double(i)/Double(wave.bins.count) <= fraction ? libraryAccent : .secondary.opacity(0.5)))
+                context.fill(Path(roundedRect: rect, cornerRadius: 1), with: .color(Double(i)/Double(wave.bins.count) <= fraction ? playbackAccent : .secondary.opacity(0.5)))
             }
         }
     }

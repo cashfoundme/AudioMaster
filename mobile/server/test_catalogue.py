@@ -109,6 +109,20 @@ class CatalogueTests(unittest.TestCase):
         self.edit("remove", id=ep)
         self.assertEqual(len(list(self.original.glob("*.wav"))), 2)
 
+    def test_inline_create_and_save(self):
+        self.audio("Track.wav", self.original)
+        self.scan()
+        track = self.original_row()["id"]
+        self.edit("create_and_save", id=track, title="New EP", kind="ep", project_ids=[])
+        first = self.catalogue.snapshot()["releases"][0]
+        self.assertEqual(first["track_ids"], [track])
+        self.edit("create_and_save", id=track, title="Album", kind="album", project_ids=[first["id"]])
+        before = self.catalogue.snapshot()["releases"]
+        self.assertEqual([r["track_ids"] for r in before], [[track],[track]])
+        with self.assertRaises(CatalogueError):
+            self.edit("create_and_save", id=track, title=" ", kind="ep", project_ids=[])
+        self.assertEqual(self.catalogue.snapshot()["releases"], before)
+
     def test_project_membership_atomic_and_preserves_order(self):
         for name in ("a.wav", "b.wav", "c.wav"):
             self.audio(name, self.original)

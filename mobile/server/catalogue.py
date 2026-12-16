@@ -556,7 +556,7 @@ class Catalogue:
                 if not isinstance(value, str) or len(value) > (240 if field == "title" else 4000) or (field == "title" and not value.strip()):
                     raise CatalogueError(400, "Invalid track metadata")
                 draft["track_metadata"].setdefault(key, {})[field] = value.strip()
-            elif action == "set_projects":
+            elif action in ("set_projects", "create_and_save"):
                 ids = data.get("project_ids")
                 if (not isinstance(key, str) or key not in draft["files"] or
                     not isinstance(ids, list) or len(ids) > MAX_RELEASES or
@@ -564,6 +564,15 @@ class Catalogue:
                     len(set(ids)) != len(ids)):
                     raise CatalogueError(400, "Invalid project membership")
                 selected = set(ids)
+                if action == "create_and_save":
+                    title, kind = data.get("title"), data.get("kind")
+                    if not isinstance(title, str) or not title.strip() or len(title) > 120 or kind not in ("album", "ep", "single"):
+                        raise CatalogueError(400, "Invalid project")
+                    if len(releases) >= MAX_RELEASES:
+                        raise CatalogueError(413, "Collection limit reached")
+                    new_id = uuid.uuid4().hex
+                    releases.append(dict(id=new_id, title=title.strip(), kind=kind, parent=None, track_ids=[], cover=None))
+                    selected.add(new_id)
                 # One revision-checked transaction; keep every other track and its order.
                 for release in releases:
                     if release["kind"] == "folder":
