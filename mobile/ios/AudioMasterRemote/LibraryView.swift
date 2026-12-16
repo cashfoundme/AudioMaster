@@ -1802,9 +1802,9 @@ struct LibraryView: View {
                                 Label("Remove", systemImage: "minus.circle")
                             }
                         }
+                        .listRowBackground(Color.clear)
+                        .listRowSeparator(.hidden)
                     }
-                    .listRowBackground(Color.clear)
-                    .listRowSeparator(.hidden)
                     .onMove { offsets, destination in model.moveUpcoming(from: offsets, to: destination) }
                     .onDelete { model.removeUpcoming(at: $0) }
                 } header: {
