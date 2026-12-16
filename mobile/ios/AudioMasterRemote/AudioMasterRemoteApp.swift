@@ -753,7 +753,7 @@ final class Workspace: ObservableObject {
 }
 
 /// Keep the UIKit delegate alive for the complete picker presentation.
-private struct AudioDocumentPicker: UIViewControllerRepresentable {
+struct AudioDocumentPicker: UIViewControllerRepresentable {
     let multiple: Bool
     let onSelection: ([URL]?) -> Void
 

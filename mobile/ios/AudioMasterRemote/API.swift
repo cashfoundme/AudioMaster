@@ -237,6 +237,20 @@ struct RemoteAPI {
         return try JSONDecoder().decode(JobStatus.self, from: data)
     }
     func archiveMasters(_ job: String) async throws -> [String: Int] { try await json("v1/jobs/\(job)/archive", method: "POST") }
+    func uploadToProject(_ url: URL, release: String) async throws -> LibrarySnapshot {
+        let scoped = url.startAccessingSecurityScopedResource()
+        defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+        let size = try url.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
+        guard size > 0, size <= 512 * 1024 * 1024 else { throw RemoteError(message: "Choose audio up to 512 MB.") }
+        var req = request("v1/library/import/\(release)", method: "PUT")
+        req.setValue(url.lastPathComponent.addingPercentEncoding(withAllowedCharacters: .alphanumerics), forHTTPHeaderField: "X-Audio-Name")
+        req.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
+        let client = session()
+        defer { client.finishTasksAndInvalidate() }
+        let (data, response) = try await client.upload(for: req, fromFile: url)
+        try check(response, data: data)
+        return try JSONDecoder().decode(LibrarySnapshot.self, from: data)
+    }
     func library() async throws -> LibrarySnapshot { try await json("v1/library") }
     func refreshLibrary() async throws -> LibrarySnapshot { try await json("v1/library/refresh", method: "POST") }
     func autoMatchLibrary() async throws -> LibrarySnapshot { try await json("v1/library/auto-match", method: "POST") }

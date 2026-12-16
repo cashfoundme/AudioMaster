@@ -282,3 +282,35 @@ class CatalogueTests(unittest.TestCase):
         self.catalogue.request_scan(match=True)
         self.scan()
         self.assertEqual(self.original_row()["master_id"], master["id"])
+
+    def test_shared_manual_master_and_metadata(self):
+        for name in ("A - Song.wav", "B - Song.wav"):
+            self.audio(name, self.original)
+        self.audio("Song_mastered.wav", self.mastered)
+        self.scan()
+        rows = self.catalogue.snapshot()["tracks"]
+        ids = [r["id"] for r in rows if r["kind"] == "original"]
+        master = next(r["id"] for r in rows if r["kind"] == "mastered")
+        for key in ids:
+            self.edit("match", original=key, master=master)
+        self.edit("lyrics", id=ids[0], lyrics="[00:02.00]Test")
+        self.edit("rename_track", id=ids[0], title="Alias")
+        self.scan()
+        rows = {r["id"]: r for r in self.catalogue.snapshot()["tracks"]}
+        self.assertEqual([rows[k]["master_id"] for k in ids], [master, master])
+        self.assertEqual(rows[ids[0]]["lyrics"], "[00:02.00]Test")
+        self.assertEqual(rows[ids[0]]["title"], "Alias")
+        self.assertTrue((self.original / rows[ids[0]]["name"]).exists())
+        self.edit("match", original=ids[0], master=None)
+        self.assertEqual(self.catalogue.state["matches"], {ids[1]: master})
+
+    def test_files_import(self):
+        release = self.edit("create", title="EP", kind="ep")["releases"][0]["id"]
+        self.audio("source.wav", self.root)
+        with patch("catalogue.probe", return_value=dict(title="source", artist="", duration=2)):
+            result = self.catalogue.import_audio(self.root/"source.wav", "Song.wav", release)
+            for name in ("Song.wav", "../Song.wav", ".hidden.wav"):
+                with self.assertRaises(CatalogueError):
+                    self.catalogue.import_audio(self.root/"source.wav", name, release)
+        self.scan()
+        self.assertEqual(result["releases"][0]["track_ids"], [self.original_row()["id"]])

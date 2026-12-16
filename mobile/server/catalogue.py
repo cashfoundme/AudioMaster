@@ -174,7 +174,7 @@ def safe_open(root, relative):
 def probe(root, relative):
     try:
         with safe_open(root, relative) as f:
-            proc = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration:format_tags=title,artist",
+            proc = subprocess.run(["ffprobe", "-v", "error", "-protocol_whitelist", "file", "-format_whitelist", "wav,flac,mp3,mov,mp4,m4a,3gp,3g2,mj2,aac,aiff,ogg,asf", "-show_entries", "format=duration:format_tags=title,artist",
                                    "-of", "json", f"/dev/fd/{f.fileno()}"], pass_fds=(f.fileno(),),
                                   capture_output=True, timeout=15, check=True)
         data = json.loads(proc.stdout).get("format", {})
@@ -404,6 +404,10 @@ class Catalogue:
             grouped.setdefault(master["id"], []).append((score, key))
         confirmed = {}
         for master_id, group in grouped.items():
+            manual_keys = [key for _, key in group if key in manual_matches]
+            if manual_keys:
+                confirmed.update({key: by_id[master_id] for key in manual_keys})
+                continue
             group.sort(key=lambda item: (-item[0], item[1]))
             score, winner = group[0]
             # Exact/manual provenance can beat a weaker contender. Equal names
@@ -443,6 +447,7 @@ class Catalogue:
             metadata = self.state["track_metadata"].get(row["id"], {})
             row["title"] = metadata.get("title", row["title"])
             row["notes"] = metadata.get("notes", "")
+            row["lyrics"] = metadata.get("lyrics", "")
             measured_id = row["master_id"] or row["id"]
             measured = self.state["measurements"].get(measured_id)
             if measured and files.get(measured_id, {}).get("signature") == measured.get("signature"):
@@ -469,6 +474,59 @@ class Catalogue:
                 return f
             except OSError:
                 raise CatalogueError(409, "File changed or unavailable; refresh the catalogue")
+
+    def import_audio(self, source, name, release_id):
+        if (not name or name.startswith(".") or Path(name).name != name or
+                len(name.encode()) > 240 or Path(name).suffix.lower() not in AUDIO or
+                any(ord(c) < 32 for c in name) or ".audiomaster-" in name):
+            raise CatalogueError(400, "Invalid audio filename")
+        meta = probe(source.parent, source.name)
+        if not meta["duration"]:
+            raise CatalogueError(400, "Cannot read audio. Check the file and FFprobe on your Mac.")
+        if meta["title"] == source.stem:
+            meta["title"] = Path(name).stem
+        with self.scan_lock, self.lock:
+            draft = json.loads(json.dumps(self.state))
+            release = next((r for r in draft["releases"] if r["id"] == release_id and r["kind"] != "folder"), None)
+            if release is None:
+                raise CatalogueError(404, "Project unavailable")
+            if len(draft["files"]) >= MAX_FILES:
+                raise CatalogueError(413, "Library is full")
+            root = os.open(self.roots["original"], os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            temp = ".audiomaster-" + uuid.uuid4().hex
+            try:
+                fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=root)
+                with os.fdopen(fd, "wb") as out, source.open("rb") as audio:
+                    shutil.copyfileobj(audio, out, length=1024*1024)
+                    out.flush()
+                    os.fsync(out.fileno())
+                try:
+                    os.link(temp, name, src_dir_fd=root, dst_dir_fd=root, follow_symlinks=False)
+                except FileExistsError:
+                    raise CatalogueError(409, "Filename already exists. Choose it from Library or rename the incoming copy.")
+                try:
+                    os.unlink(temp, dir_fd=root)
+                    info = os.stat(name, dir_fd=root, follow_symlinks=False)
+                    key = identity("original", info, name)
+                    role = "mastered" if re.search(r"(?<!un)mastered", name, re.I) else "original"
+                    draft["files"][key] = dict(id=key, kind=role, root_kind="original", relative=name,
+                        name=name, signature=[info.st_size, info.st_mtime_ns], available=True,
+                        unavailable_reason=None, size=info.st_size, **meta)
+                    release["track_ids"].append(key)
+                    draft["revision"] += 1
+                    atomic_json(self.state_path, draft)
+                except Exception:
+                    os.unlink(name, dir_fd=root)
+                    raise
+                self.state = draft
+                self.cached_match_rows = None
+            finally:
+                try:
+                    os.unlink(temp, dir_fd=root)
+                except FileNotFoundError:
+                    pass
+                os.close(root)
+        return self.snapshot()
 
     def archive(self, outputs):
         """Explicitly copy finished masters to the configured folder, never overwrite."""
@@ -545,15 +603,13 @@ class Catalogue:
                 if master is None:
                     draft["matches"].pop(original, None)
                 else:
-                    if any(k != original and v == master for k, v in draft["matches"].items()):
-                        raise CatalogueError(409, "Master already manually assigned")
                     draft["matches"][original] = master
-            elif action in ("rename_track", "track_notes"):
+            elif action in ("rename_track", "track_notes", "lyrics"):
                 if not isinstance(key, str) or key not in draft["files"]:
                     raise CatalogueError(404, "Track not found")
-                field = "title" if action == "rename_track" else "notes"
+                field = {"rename_track": "title", "track_notes": "notes", "lyrics": "lyrics"}[action]
                 value = data.get(field)
-                if not isinstance(value, str) or len(value) > (240 if field == "title" else 4000) or (field == "title" and not value.strip()):
+                if not isinstance(value, str) or len(value) > {"title": 240, "notes": 4000, "lyrics": 12000}[field] or (field == "title" and not value.strip()):
                     raise CatalogueError(400, "Invalid track metadata")
                 draft["track_metadata"].setdefault(key, {})[field] = value.strip()
             elif action in ("set_projects", "create_and_save"):

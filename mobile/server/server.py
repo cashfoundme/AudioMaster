@@ -20,7 +20,7 @@ import stat
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import urlsplit, unquote
 from catalogue import Catalogue, CatalogueError
 
 API = 1
@@ -444,6 +444,21 @@ class Handler(BaseHTTPRequestHandler):
                 raise APIError(404, "Library is not configured")
             if self.command == "GET" and len(parts) == 2:
                 return self.send_json(catalogue.snapshot())
+            if self.command == "PUT" and len(parts) == 4 and parts[2] == "import":
+                size = self.length(MAX_FILE)
+                if not size or shutil.disk_usage(bridge.root).free < 2*size + 512*1024*1024:
+                    raise APIError(413, "Empty file or insufficient storage")
+                name = unquote(self.headers.get("X-Audio-Name", ""))
+                with tempfile.TemporaryDirectory(dir=bridge.root) as tmp:
+                    source = Path(tmp) / "upload"
+                    with source.open("xb") as out:
+                        while size:
+                            chunk = self.rfile.read(min(size, 1024*1024))
+                            if not chunk:
+                                raise APIError(400, "Incomplete audio upload")
+                            out.write(chunk)
+                            size -= len(chunk)
+                    return self.send_json(catalogue.import_audio(source, name, parts[3]))
             if self.command == "POST" and parts[2:] == ["refresh"]:
                 return self.send_json(catalogue.request_scan())
             if self.command == "POST" and parts[2:] == ["auto-match"]:

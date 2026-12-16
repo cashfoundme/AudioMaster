@@ -23,6 +23,7 @@ struct LibraryTrack: Codable, Identifiable, Hashable {
     let measurement: [String: Double]?
     let candidate_ids: [String]?
     let unavailable_reason: String?
+    let lyrics: String?
     let notes: String?
     var isOriginal: Bool { kind == "original" }
     var statusLabel: String {
@@ -80,13 +81,14 @@ struct LibraryEdit: Encodable {
     var original: String? = nil
     var master: String? = nil
     var notes: String? = nil
+    var lyrics: String? = nil
     var imports: [ReleaseImport]? = nil
 }
 
 private let playbackAccent = Color(red: 0.57, green: 0.96, blue: 0.61)
-private let libraryAccent = Color(red: 0.22, green: 0.74, blue: 0.89)
-private let librarySurface = Color(red: 0.075, green: 0.10, blue: 0.17)
-private let libraryBackground = Color(red: 0.025, green: 0.04, blue: 0.08)
+private let libraryAccent = Color(red: 0.72, green: 0.92, blue: 0.67)
+private let librarySurface = Color(white: 0.115)
+private let libraryBackground = Color(white: 0.055)
 
 @MainActor
 private final class LibraryPlaybackProgress: ObservableObject {
@@ -281,6 +283,14 @@ private final class LibraryModel: NSObject, ObservableObject, AVAudioPlayerDeleg
                (value.scanned_at ?? 0) < (previous.scanned_at ?? 0) { return }
         }
         snapshot = value
+        if let current {
+            let rows = Dictionary(uniqueKeysWithValues: value.tracks.map { ($0.id, $0) })
+            queue = queue.map { rows[$0.id] ?? $0 }
+            if let updated = rows[current.id], updated != current {
+                self.current = updated
+                publishNowPlaying()
+            }
+        }
         if let url = cacheURL, let data = try? JSONEncoder().encode(value) {
             try? data.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
         }
@@ -821,6 +831,10 @@ struct LibraryView: View {
     @State private var detailTrack: LibraryTrack?
     @State private var assignTrack: LibraryTrack?
     @State private var playerProjects: LibraryTrack?
+    @State private var audioProject: LibraryRelease?
+    @State private var uploading = false
+    @State private var lyricTrack: LibraryTrack?
+    @State private var delivery: DeliverySheet?
     @State private var fileImport = false
     @State private var coverRelease: String?
     @State private var shareAudio: URL?
@@ -872,7 +886,8 @@ struct LibraryView: View {
             })
             }
         }
-        .safeAreaInset(edge: .bottom, spacing: 0) { if model.current != nil { miniPlayer } }
+        .overlay(alignment: .bottom) { if model.current != nil { miniPlayer } }
+        .overlay(alignment: .top) { if uploading { ProgressView("Importing audio…").padding().background(.regularMaterial, in: Capsule()) } }
         .background(libraryBackground)
         .tint(libraryAccent)
         .task(id: "\(active)-\(scenePhase == .active)-\(workspace.address)-\(workspace.token)") {
@@ -930,7 +945,54 @@ struct LibraryView: View {
         }
         .sheet(item: $detailTrack) { track in trackDetails(track) }
         .sheet(item: $assignTrack) { track in projectMembership(track) }
-        .sheet(item: $trackEditor) { track in
+        .sheet(item: expandedPlayer ? .constant(nil) : $trackEditor) { track in editor(track) }
+        .sheet(item: expandedPlayer ? .constant(nil) : $lyricTrack) { track in lyricView(track) }
+        .sheet(item: expandedPlayer ? .constant(nil) : $delivery) { item in item }
+        .sheet(item: $audioProject) { release in
+            AudioDocumentPicker(multiple: true) { selection in
+                let urls = selection ?? []
+                audioProject = nil
+                guard let api, !urls.isEmpty else { return }
+                uploading = true
+                Task {
+                    defer { uploading = false }
+                    var failures = [String]()
+                    for url in urls {
+                        do { model.apply(try await api.uploadToProject(url, release: release.id)) }
+                        catch { failures.append(url.lastPathComponent + " — " + error.localizedDescription) }
+                    }
+                    if !failures.isEmpty { model.error = failures.joined(separator: "\n") }
+                }
+            }
+        }
+        .fileImporter(isPresented: $fileImport, allowedContentTypes: coverRelease == nil ? [.json] : [.image], onCompletion: importDocument)
+        .alert(creation == "rename" ? "Rename collection" : "New \(creation ?? "collection")", isPresented: Binding(
+            get: { creation != nil }, set: { if !$0 { creation = nil } })) {
+            TextField("Name", text: $title)
+            Button("Save") { createOrRename() }
+            Button("Cancel", role: .cancel) { creation = nil }
+        }
+        .alert("Library", isPresented: Binding(get: { model.error != nil }, set: { if !$0 { model.error = nil } })) {
+            Button("OK") { model.error = nil }
+        } message: { Text(model.error ?? "") }
+        .sheet(isPresented: Binding(get: { shareAudio != nil && !expandedPlayer }, set: { if !$0 { clearShare() } })) {
+            if let url = shareAudio { LibraryShareSheet(url: url) }
+        }
+        .sheet(item: $moveRelease) { release in movePicker(release) }
+        .confirmationDialog("Remove collection?", isPresented: Binding(get: { removeRelease != nil }, set: { if !$0 { removeRelease = nil } })) {
+            Button("Remove collection", role: .destructive) {
+                guard let release = removeRelease, let api, let revision = model.snapshot?.revision else { return }
+                removeRelease = nil
+                Task {
+                    if await model.edit(api, LibraryEdit(revision: revision, action: "remove", id: release.id)) {
+                        if path.last == release.id { path.removeLast() }
+                    }
+                }
+            }
+        } message: { Text("Audio files are never deleted. Move nested collections first.") }
+    }
+
+    private func editor(_ track: LibraryTrack) -> some View {
             NavigationStack {
                 Form {
                     if trackEditorNotes { TextEditor(text: $trackText).frame(minHeight: 180) }
@@ -949,7 +1011,7 @@ struct LibraryView: View {
                     }
             }.presentationDetents([.medium, .large])
         }
-        .fileImporter(isPresented: $fileImport, allowedContentTypes: coverRelease == nil ? [.json] : [.image]) { result in
+    private func importDocument(_ result: Result<URL, Error>) {
             let release = coverRelease
             coverRelease = nil
             do {
@@ -967,40 +1029,12 @@ struct LibraryView: View {
                 }
             } catch { model.error = error.localizedDescription }
         }
-        .alert(creation == "rename" ? "Rename collection" : "New \(creation ?? "collection")", isPresented: Binding(
-            get: { creation != nil }, set: { if !$0 { creation = nil } })) {
-            TextField("Name", text: $title)
-            Button("Save") { createOrRename() }
-            Button("Cancel", role: .cancel) { creation = nil }
-        }
-        .alert("Library", isPresented: Binding(get: { model.error != nil }, set: { if !$0 { model.error = nil } })) {
-            Button("OK") { model.error = nil }
-        } message: { Text(model.error ?? "") }
-        .sheet(isPresented: Binding(get: { shareAudio != nil }, set: { if !$0 { clearShare() } })) {
-            if let url = shareAudio { LibraryShareSheet(url: url) }
-        }
-        .sheet(item: $moveRelease) { release in movePicker(release) }
-        .confirmationDialog("Remove collection?", isPresented: Binding(get: { removeRelease != nil }, set: { if !$0 { removeRelease = nil } })) {
-            Button("Remove collection", role: .destructive) {
-                guard let release = removeRelease, let api, let revision = model.snapshot?.revision else { return }
-                removeRelease = nil
-                Task {
-                    if await model.edit(api, LibraryEdit(revision: revision, action: "remove", id: release.id)) {
-                        if path.last == release.id { path.removeLast() }
-                    }
-                }
-            }
-        } message: { Text("Audio files are never deleted. Move nested collections first.") }
-    }
-
     private var overview: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 20) {
                 syncStatus
                 if model.snapshot?.enabled == true {
-                    Button { Task { if let api { await model.autoMatch(api) } } } label: {
-                        Label(matching ? "Matching…" : "Auto Match All", systemImage: "wand.and.stars")
-                    }.disabled(!model.online || matching)
+
                     Button { filter = "all"; query = ""; path.append("tracks") } label: {
                         HStack {
                             Label("All tracks", systemImage: "music.note.list").font(.headline)
@@ -1019,13 +1053,13 @@ struct LibraryView: View {
                         Text("Folders").font(.headline)
                         collectionGrid(releases.filter { $0.folder && $0.parent == nil })
                     }
-                    summary
+                    DisclosureGroup("Mastering status") { autoMatchControls; summary }
                     Button("Import release tracklists", systemImage: "list.bullet.rectangle") { coverRelease = nil; fileImport = true }.disabled(!canEdit)
                 } else {
                     ContentUnavailableView("Set up your music library", systemImage: "rectangle.stack",
                         description: Text("On your Mac, open Configure-Library.command, select your original and mastered folders, then restart AudioMaster."))
                 }
-            }.padding(18)
+            }.padding(18).padding(.bottom, model.current == nil ? 20 : 100)
         }.background(libraryBackground)
             .refreshable { if let api { await model.fetch(api, refresh: true) } }
             .toolbar { ToolbarItem(placement: .topBarTrailing) { refreshButton } }
@@ -1155,13 +1189,18 @@ struct LibraryView: View {
                 HStack { Text("Projects").font(.title2.bold()); Spacer(); createMenu(in: release.id) }
                 collectionGrid(releases.filter { $0.parent == release.id })
                 if !releases.contains(where: { $0.parent == release.id }) { Text("Add an album, EP, single or nested folder.").foregroundStyle(.secondary) }
-            }.padding(18)
+            }.padding(18).padding(.bottom, model.current == nil ? 20 : 100)
         }.background(libraryBackground).navigationTitle(release.title)
             .toolbar { ToolbarItem(placement: .topBarTrailing) { renameButton(release) } }
     }
 
     private func renameButton(_ release: LibraryRelease) -> some View {
         Menu {
+            if !release.folder {
+                Button("Distributor sheet", systemImage: "tablecells") {
+                    delivery = DeliverySheet(release: release.title, tracks: release.track_ids.compactMap { id in tracks.first { $0.id == id } })
+                }
+            }
             Button("Rename", systemImage: "pencil") {
                 focusedRelease = release.id; title = release.title; creation = "rename"
             }
@@ -1194,14 +1233,17 @@ struct LibraryView: View {
                             .buttonStyle(.borderedProminent).disabled(!model.online || !ordered.contains(where: \.available))
                         Button { addTo = release } label: { Label("Add tracks", systemImage: "plus").frame(maxWidth: .infinity) }.buttonStyle(.bordered).disabled(!canEdit)
                     }
+                    Button { audioProject = release } label: {
+                        Label("Import audio from Files", systemImage: "folder.badge.plus").frame(maxWidth: .infinity, minHeight: 42)
+                    }.buttonStyle(.bordered).disabled(!canEdit || uploading)
                     HStack {
-                        LibraryCoverPicker { item in await updateCover(item, release: release.id) }.disabled(!canEdit)
+                        LibraryCoverPicker { item in await updateCover(item, release: release.id) }
                         Spacer()
-                        Button("Files", systemImage: "folder") { coverRelease = release.id; fileImport = true }.disabled(!canEdit)
-                    }.font(.subheadline)
+                        Button("Cover from Files", systemImage: "folder") { coverRelease = release.id; fileImport = true }
+                    }.font(.subheadline).buttonStyle(.borderless).disabled(!canEdit)
                     Text("\(ordered.filter { $0.status == "mastered" }.count) matched masters").font(.subheadline).foregroundStyle(.green)
                 }.padding(.vertical, 8)
-            }.listRowBackground(librarySurface)
+            }.listRowBackground(Color.clear).listRowSeparator(.hidden)
             if let unresolved = release.unresolved_titles, !unresolved.isEmpty {
                 Section("Needs matching") {
                     ForEach(Array(unresolved.enumerated()), id: \.offset) { _, name in
@@ -1210,7 +1252,7 @@ struct LibraryView: View {
                     Text("No unique local match. Add the correct recording from your library.").font(.subheadline)
                 }
             }
-            Section("Track order") {
+            Section {
                 ForEach(Array(ordered.enumerated()), id: \.element.id) { index, track in
                     trackRow(track, number: index + 1, queue: ordered.filter(\.available), release: release)
                         .draggable(track.id)
@@ -1232,7 +1274,8 @@ struct LibraryView: View {
                 }
                 if ordered.isEmpty { Text("Add tracks to curate this release.").foregroundStyle(.secondary) }
             }
-        }.scrollContentBackground(.hidden).background(libraryBackground)
+        }.listStyle(.plain).contentMargins(.bottom, model.current == nil ? 20 : 100, for: .scrollContent)
+            .scrollContentBackground(.hidden).background(libraryBackground)
             .navigationTitle(release.title).navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) { renameButton(release) }
@@ -1253,21 +1296,34 @@ struct LibraryView: View {
     }
 
     private var catalogue: some View {
-        List {
-            Section { autoMatchControls }.listRowBackground(librarySurface)
-            Picker("Mastering status", selection: $filter) {
-                Text("All tracks").tag("all")
-                Text("Matched masters").tag("mastered")
-                Text("No match found").tag("unmastered")
-                Text("Needs review").tag("review")
-                Text("Unassigned masters").tag("unassigned")
-                Text("Unavailable").tag("unavailable")
-            }.pickerStyle(.menu)
-            if filter == "review" && filtered.isEmpty {
-                Text("No ambiguous matches in the current results. Run Auto Match All to rescan.").foregroundStyle(.secondary)
+        let rows = filtered
+        let playable = rows.filter(\.available)
+        return List {
+            HStack {
+                Menu {
+                    Picker("Mastering status", selection: $filter) {
+                        Text("All tracks").tag("all")
+                        Text("Matched").tag("mastered")
+                        Text("No match").tag("unmastered")
+                        Text("Review").tag("review")
+                        Text("Unassigned").tag("unassigned")
+                        Text("Unavailable").tag("unavailable")
+                    }
+                } label: { Label("\(rows.count) · " + (filter == "all" ? "All" : filter.capitalized), systemImage: "line.3.horizontal.decrease") }
+                Spacer()
+                Button(matching ? "Matching…" : "Auto Match All") {
+                    if let api { Task { await model.autoMatch(api) } }
+                }.disabled(!model.online || matching)
+            }.font(.subheadline.weight(.medium)).buttonStyle(.borderless)
+                .listRowBackground(Color.clear).listRowSeparator(.hidden)
+            if reviewCount > 0 && filter != "review" {
+                Button("Review \(reviewCount) ambiguous matches") { query = ""; filter = "review" }
+                    .font(.subheadline).foregroundStyle(.secondary).listRowBackground(Color.clear).listRowSeparator(.hidden)
             }
-            ForEach(filtered) { track in trackRow(track, number: nil, queue: filtered.filter(\.available)) }
-        }.searchable(text: $query, prompt: "Search titles, artists or folders")
+            if rows.isEmpty { Text("No tracks match this search or filter.").foregroundStyle(.secondary).listRowBackground(Color.clear) }
+            ForEach(rows) { track in trackRow(track, number: nil, queue: playable) }
+        }.listStyle(.plain).contentMargins(.bottom, model.current == nil ? 20 : 100, for: .scrollContent)
+            .searchable(text: $query, prompt: "Titles, artists or folders")
             .navigationTitle("All tracks").scrollContentBackground(.hidden).background(libraryBackground)
     }
 
@@ -1276,44 +1332,43 @@ struct LibraryView: View {
     }
 
     private func trackRow(_ track: LibraryTrack, number: Int?, queue: [LibraryTrack], release: LibraryRelease? = nil) -> some View {
-        HStack(spacing: 12) {
-            if let number { Text("\(number)").font(.subheadline.monospacedDigit()).foregroundStyle(.secondary).frame(minWidth: 20) }
-            VStack(alignment: .leading, spacing: 6) {
+        let active = model.current?.id == track.id
+        return HStack(spacing: 11) {
+            Button {
+                if active && model.player != nil { model.toggle() }
+                else { play(track, master: false, queue: queue) }
+            } label: {
+                ZStack {
+                    if let number {
+                        Text("\(number)").font(.callout.monospacedDigit()).foregroundStyle(.secondary).opacity(active ? 0 : 1)
+                    } else { queueCover(track) }
+                    if active {
+                        Image(systemName: model.playing ? "pause.fill" : "play.fill").font(.caption)
+                            .padding(7).background(.black.opacity(0.72), in: Circle()).foregroundStyle(playbackAccent)
+                    }
+                }.frame(width: number == nil ? 46 : 32, height: 46).contentShape(Rectangle())
+            }.buttonStyle(.plain).disabled(!model.online || !track.available).accessibilityLabel(active && model.playing ? "Pause" : "Play")
+            VStack(alignment: .leading, spacing: 4) {
                 Button { editTrack(track, notes: false) } label: {
-                    Text(track.title).font(.body.weight(.medium)).foregroundStyle(.primary).lineLimit(2)
-                }.buttonStyle(.plain).disabled(!canEdit)
+                    Text(track.title).font(.body.weight(.medium)).lineLimit(1).foregroundStyle(active ? playbackAccent : Color.primary)
+                        .frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
+                }.buttonStyle(.plain).disabled(!canEdit).accessibilityHint("Rename track")
                 Button {
                     if track.isOriginal && track.status == "review" { matchTrack = track }
                     else { play(track, master: false, queue: queue) }
                 } label: {
-                    VStack(alignment: .leading, spacing: 5) {
-                    HStack {
-                        Circle().fill(statusColor(track.status)).frame(width: 7, height: 7)
-                        Text(track.statusLabel).foregroundStyle(statusColor(track.status))
-                        if let duration = track.duration { Text(durationText(duration)).foregroundStyle(.secondary) }
-                    }.font(.caption)
-                    if let reason = track.unavailable_reason { Text(reason).font(.caption).foregroundStyle(.secondary) }
-                    if !track.artist.isEmpty { Text(track.artist).font(.caption).foregroundStyle(.secondary) }
-                    if let lufs = track.measurement?["lufs"] {
-                        Text(String(format: "Delivered %.1f LUFS", lufs)).font(.caption).foregroundStyle(libraryAccent)
-                    }
-                    }
-                }.buttonStyle(.plain).disabled(!model.online || !track.available || (track.status == "review" && !canEdit))
-            }.frame(maxWidth: .infinity, alignment: .leading)
-            Button {
-                if model.current?.id == track.id && model.player != nil { model.toggle() }
-                else { play(track, master: false, queue: queue) }
-            } label: {
-                Image(systemName: model.current?.id == track.id && model.playing ? "pause.circle.fill" : "play.circle")
-                    .font(.title2).frame(minWidth: 38, minHeight: 44)
-            }.buttonStyle(.plain).foregroundStyle(libraryAccent).disabled(!model.online || !track.available)
-            Button {
-                trackActions = TrackActionTarget(track: track, queue: queue, release: release)
-            } label: {
-                Image(systemName: "ellipsis.circle").font(.title3).frame(minWidth: 44, minHeight: 44)
-            }.buttonStyle(.plain).foregroundStyle(libraryAccent)
-                .accessibilityLabel("Actions for " + track.title)
-        }.listRowBackground(librarySurface)
+                    HStack(spacing: 5) {
+                        Circle().fill(statusColor(track.status)).frame(width: 6, height: 6)
+                        Text(track.artist.isEmpty || track.status == "review" ? track.statusLabel : track.artist)
+                        if let d = track.duration { Text("· " + durationText(d)).fixedSize() }
+                    }.font(.subheadline).lineLimit(1).foregroundStyle(.secondary)
+                }.buttonStyle(.plain).disabled(!model.online || !track.available)
+            }
+            Button { trackActions = TrackActionTarget(track: track, queue: queue, release: release) } label: {
+                Image(systemName: "ellipsis").frame(width: 44, height: 44).contentShape(Rectangle())
+            }.buttonStyle(.plain).accessibilityLabel("Actions for " + track.title)
+        }.frame(minHeight: 52).listRowInsets(EdgeInsets(top: 4, leading: 16, bottom: 4, trailing: 6))
+            .listRowBackground(Color.clear).listRowSeparator(.hidden)
     }
 
     private func afterTrackActions(_ action: @escaping () -> Void) {
@@ -1342,6 +1397,7 @@ struct LibraryView: View {
                 Section("Track") {
                     Button("Rename track", systemImage: "pencil") { afterTrackActions { editTrack(track, notes: false) } }.disabled(!canEdit)
                     Button("Notes", systemImage: "note.text") { afterTrackActions { editTrack(track, notes: true) } }.disabled(!canEdit)
+                    Button("Synced lyrics", systemImage: "quote.bubble") { afterTrackActions { lyricTrack = track } }
                     Button("Track information", systemImage: "info.circle") { afterTrackActions { detailTrack = track } }
                     Button("Saved in projects", systemImage: "bookmark") { afterTrackActions { assignTrack = track } }.disabled(!canEdit)
                     if track.isOriginal { Button("Review / correct match", systemImage: "link") { afterTrackActions { matchTrack = track } }.disabled(!canEdit) }
@@ -1375,6 +1431,7 @@ struct LibraryView: View {
                     Button { setMatch(track: track, master: master.id) } label: {
                         VStack(alignment: .leading, spacing: 5) {
                             Text(master.title)
+                            if master.status == "counterpart" { Text("Already linked · can be shared").font(.caption).foregroundStyle(.secondary) }
                             if candidates.contains(master.id) { Text("Suggested match").font(.subheadline).foregroundStyle(libraryAccent) }
                             Text(master.relative).font(.subheadline).foregroundStyle(.secondary)
                             if let duration = master.duration { Text(durationText(duration)).font(.subheadline).foregroundStyle(.secondary) }
@@ -1476,6 +1533,13 @@ struct LibraryView: View {
             }.navigationTitle("Track information").toolbar {
                 ToolbarItem(placement: .confirmationAction) { Button("Done") { detailTrack = nil } }
             }
+        }
+    }
+
+    private func lyricView(_ track: LibraryTrack) -> some View {
+        TimedLyrics(track: track, model: model, progress: model.progress) { text in
+            guard canEdit, let api, let revision = model.snapshot?.revision else { return false }
+            return await model.edit(api, LibraryEdit(revision: revision, action: "lyrics", id: track.id, lyrics: text))
         }
     }
 
@@ -1612,8 +1676,15 @@ struct LibraryView: View {
                         if let api { model.play(current, master: !model.currentMaster, api: api, resume: model.position) }
                     }.disabled(!model.online || model.loading)
                 }
+                Button("Rename track", systemImage: "pencil") { editTrack(current, notes: false) }.disabled(!canEdit)
+                Button("Notes", systemImage: "note.text") { editTrack(current, notes: true) }.disabled(!canEdit)
+                Button("Synced lyrics", systemImage: "quote.bubble") { lyricTrack = current }
+                Button("Queue", systemImage: "list.bullet") { showQueue = true }
+                Button(showWaveform ? "Hide waveform" : "Show waveform", systemImage: "waveform") { showWaveform.toggle() }
+                Button("Distributor sheet", systemImage: "tablecells") {
+                    delivery = DeliverySheet(release: memberships(current).first?.title ?? "", tracks: [current])
+                }
                 Button("Share audio", systemImage: "square.and.arrow.up") {
-                    expandedPlayer = false
                     exportTrack(current, master: model.currentMaster)
                 }.disabled(downloadInProgress || !model.online)
             }
@@ -1692,9 +1763,9 @@ struct LibraryView: View {
                     LibraryPlaybackTimeline(model: model, progress: model.progress, showWaveform: showWaveform).tint(.white)
                     transport
                     HStack {
-                        Button { showWaveform.toggle() } label: {
-                            Image(systemName: "waveform").foregroundStyle(showWaveform ? playbackAccent : Color.white).frame(width: 44, height: 44)
-                        }.accessibilityLabel("Toggle waveform").disabled(model.waveform == nil)
+                        Button { lyricTrack = model.current } label: {
+                            Image(systemName: "quote.bubble").frame(width: 44, height: 44)
+                        }.accessibilityLabel("Synced lyrics")
                         Spacer()
                         outputButton
                         Spacer()
@@ -1712,6 +1783,12 @@ struct LibraryView: View {
         }
         .preferredColorScheme(.dark)
         .sheet(item: $playerProjects) { track in projectMembership(track) }
+        .sheet(item: $trackEditor) { track in editor(track) }
+        .sheet(item: $lyricTrack) { track in lyricView(track) }
+        .sheet(item: $delivery) { item in item }
+        .sheet(isPresented: Binding(get: { shareAudio != nil }, set: { if !$0 { clearShare() } })) {
+            if let url = shareAudio { LibraryShareSheet(url: url) }
+        }
         .sheet(isPresented: $showQueue) { playerQueue }
         .onDisappear { model.endScrub() }
     }
@@ -2216,7 +2293,7 @@ private struct LibraryCoverPicker: View {
     let selected: (PhotosPickerItem) async -> Void
     @State private var item: PhotosPickerItem?
     var body: some View {
-        PhotosPicker(selection: $item, matching: .images) { Label("Choose cover art", systemImage: "photo") }
+        PhotosPicker(selection: $item, matching: .images) { Label("Photos", systemImage: "photo") }
             .onChange(of: item) { _, value in
                 guard let value else { return }
                 Task { await selected(value); item = nil }
@@ -2255,5 +2332,150 @@ private struct TrackChooser: View {
                     }
                 }
         }.onAppear { ids = initial }
+    }
+}
+
+private struct TimedLyrics: View {
+    let track: LibraryTrack
+    @ObservedObject var model: LibraryModel
+    @ObservedObject var progress: LibraryPlaybackProgress
+    let save: (String) async -> Bool
+    @State private var draft = ""
+    @State private var editing = false
+    @State private var saving = false
+    @State private var error = ""
+    @Environment(\.dismiss) private var dismiss
+
+    private struct Line: Identifiable {
+        let id: Int
+        let time: Double?
+        let text: String
+    }
+
+    private var lines: [Line] {
+        draft.components(separatedBy: .newlines).enumerated().map { index, text in
+            if text.hasPrefix("["), let end = text.firstIndex(of: "]") {
+                let parts = text[..<end].dropFirst().split(separator: ":")
+                if parts.count == 2, let m = Double(parts[0]), let s = Double(parts[1]),
+                   m >= 0, m < 10000, s >= 0, s < 60 {
+                    return Line(id: index, time: m*60+s, text: String(text[text.index(after: end)...]))
+                }
+            }
+            return Line(id: index, time: nil, text: text)
+        }
+    }
+
+    private var reader: some View {
+        let rows = lines
+        let playing = model.current?.id == track.id
+        let active = playing ? rows.last(where: { ($0.time ?? .infinity) <= progress.position })?.id : nil
+        return ScrollViewReader { proxy in
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 18) {
+                    ForEach(rows) { line in
+                        Button {
+                            if let t = line.time, playing {
+                                model.beginScrub()
+                                model.previewScrub(min(t, model.length))
+                                model.endScrub()
+                            }
+                        } label: {
+                            Text(line.text).font(.title2.bold())
+                                .foregroundStyle(line.id == active ? playbackAccent : Color.white.opacity(0.73))
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }.buttonStyle(.plain).id(line.id)
+                    }
+                }.padding(24)
+            }.onChange(of: active, initial: true) { _, id in
+                if let id { withAnimation { proxy.scrollTo(id, anchor: .center) } }
+            }
+        }
+    }
+
+    var body: some View {
+        NavigationStack {
+            VStack {
+                if editing {
+                    Text("Paste plain text or one [mm:ss.xx] timestamp per line.").font(.footnote).foregroundStyle(.secondary)
+                    TextEditor(text: $draft).padding(.horizontal)
+                    if !error.isEmpty { Text(error).foregroundStyle(.orange) }
+                } else { reader }
+            }.navigationTitle(track.title).navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    ToolbarItem(placement: .cancellationAction) { Button("Close") { dismiss() } }
+                    ToolbarItem(placement: .confirmationAction) {
+                        Button(editing ? "Save" : "Edit") {
+                            guard editing else { editing = true; return }
+                            saving = true
+                            Task {
+                                if await save(draft) { editing = false; error = "" }
+                                else { error = model.error ?? "Reconnect to the updated Mac server and try again." }
+                                saving = false
+                            }
+                        }.disabled(saving || draft.count > 12000)
+                    }
+                }
+        }.onAppear { draft = track.lyrics ?? ""; editing = draft.isEmpty }.preferredColorScheme(.dark)
+    }
+}
+
+private struct DeliverySheet: View, Identifiable {
+    let id = UUID()
+    let release: String
+    let tracks: [LibraryTrack]
+    @State private var label = ""
+    @State private var upc = ""
+    @State private var exporting = false
+    @State private var failure = ""
+    @Environment(\.dismiss) private var dismiss
+
+    private struct CSV: FileDocument {
+        static var readableContentTypes: [UTType] { [.commaSeparatedText] }
+        let data: Data
+        init(_ text: String) { data = Data(text.utf8) }
+        init(configuration: ReadConfiguration) throws { data = configuration.file.regularFileContents ?? Data() }
+        func fileWrapper(configuration: WriteConfiguration) throws -> FileWrapper { FileWrapper(regularFileWithContents: data) }
+    }
+
+    private func cell(_ text: String) -> String {
+        let first = text.trimmingCharacters(in: .whitespacesAndNewlines).first
+        let safe = first.map { "=+-@".contains($0) } == true ? "'" + text : text
+        return "\"" + safe.replacingOccurrences(of: "\"", with: "\"\"") + "\""
+    }
+
+    private var csv: CSV {
+        var rows = ["Release,Label,UPC,Track,Title,Artist,ISRC,Explicit,Duration Seconds,Audio File,Matched Master,Lyrics"]
+        for (i, t) in tracks.enumerated() {
+            let duration = t.duration.map { String(format: "%.2f", $0) } ?? ""
+            let values = [release, label, upc, String(i+1), t.title, t.artist, "", "", duration, t.name, t.master_name ?? "", t.lyrics ?? ""]
+            rows.append(values.map(cell).joined(separator: ","))
+        }
+        return CSV(rows.joined(separator: "\r\n"))
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section(release.isEmpty ? "Recording" : release) {
+                    TextField("Label", text: $label)
+                    TextField("UPC", text: $upc)
+                }
+                Section("Delivery order") {
+                    ForEach(tracks) { t in
+                        VStack(alignment: .leading) {
+                            Text(t.title)
+                            Text(t.master_name ?? t.name).font(.caption).foregroundStyle(.secondary)
+                        }
+                    }
+                }
+                Text("Metadata only. Complete ISRC and explicit flags in the CSV before delivery. Export audio separately.").font(.footnote)
+                Button("Export CSV") { exporting = true }.disabled(tracks.isEmpty)
+                if !failure.isEmpty { Text(failure).foregroundStyle(.orange) }
+            }.navigationTitle("Distributor sheet").navigationBarTitleDisplayMode(.inline)
+                .toolbar { Button("Done") { dismiss() } }
+                .fileExporter(isPresented: $exporting, document: csv, contentType: .commaSeparatedText, defaultFilename: "Release metadata") { result in
+                    if case .failure(let error) = result { failure = error.localizedDescription }
+                }
+        }
     }
 }
