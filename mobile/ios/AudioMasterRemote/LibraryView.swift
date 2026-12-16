@@ -1532,10 +1532,19 @@ struct LibraryView: View {
         }
         .padding(.horizontal, 12).padding(.vertical, 9)
         .background {
-            LibraryArtworkBackdrop(colors: model.artworkColors, playing: model.playing && !expandedPlayer && scenePhase == .active, compact: true)
+            LibraryArtworkBackdrop(image: activeArt, colors: activePalette, playing: model.playing && !expandedPlayer && scenePhase == .active, compact: true)
                 .clipShape(RoundedRectangle(cornerRadius: 24))
         }
-        .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 24))
+        .glassEffect(.clear, in: RoundedRectangle(cornerRadius: 24))
+        .task(id: projectCover) {
+            projectImage = nil
+            projectColors = LibraryArtworkPalette.fallback
+            if let cover = projectCover, let bytes = Data(base64Encoded: cover),
+               let image = UIImage(data: bytes), let cg = image.cgImage {
+                projectImage = image
+                projectColors = LibraryArtworkPalette.colors(from: cg)
+            }
+        }
         .padding(.horizontal, 12).padding(.bottom, 5)
     }
 
@@ -1545,7 +1554,7 @@ struct LibraryView: View {
                 HStack {
                     Button { expandedPlayer = false } label: {
                         Image(systemName: "chevron.down").font(.title3).frame(width: 44, height: 44)
-                    }.accessibilityLabel("Close player")
+                    }.buttonStyle(.glass).buttonBorderShape(.circle).accessibilityLabel("Close player")
                     Spacer()
                     VStack(spacing: 2) {
                         Text("Now playing").font(.headline)
@@ -1555,7 +1564,7 @@ struct LibraryView: View {
                     Spacer()
                     Button { showQueue.toggle() } label: {
                         Image(systemName: "list.bullet").font(.title3).frame(width: 44, height: 44)
-                    }.accessibilityLabel("Playback queue")
+                    }.buttonStyle(.glass).buttonBorderShape(.circle).accessibilityLabel("Playback queue")
                 }
                 playerArtwork
                     .frame(maxWidth: 344)
@@ -1625,7 +1634,7 @@ struct LibraryView: View {
             }.padding(22).frame(maxWidth: 640).frame(maxWidth: .infinity)
         }
         .background {
-            LibraryArtworkBackdrop(colors: model.artworkColors, playing: model.playing && scenePhase == .active, compact: false)
+            LibraryArtworkBackdrop(image: activeArt, colors: activePalette, playing: model.playing && scenePhase == .active, compact: false)
                 .ignoresSafeArea()
         }
         .preferredColorScheme(.dark)
@@ -1653,7 +1662,10 @@ struct LibraryView: View {
                                     .font(.title2).frame(width: 44, height: 44)
                             }.buttonStyle(.borderless).disabled(model.loading || model.player == nil)
                                 .accessibilityLabel(model.playing ? "Pause" : "Play")
-                        }.padding(.vertical, 5)
+                        }.padding(12)
+                        .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 20))
+                        .listRowBackground(Color.clear)
+                        .listRowInsets(EdgeInsets())
                     }
                 }
                 Section {
@@ -1687,6 +1699,8 @@ struct LibraryView: View {
                             }
                         }
                     }
+                    .listRowBackground(Color.clear)
+                    .listRowSeparator(.hidden)
                     .onMove { offsets, destination in model.moveUpcoming(from: offsets, to: destination) }
                     .onDelete { model.removeUpcoming(at: $0) }
                 } header: {
@@ -1704,24 +1718,39 @@ struct LibraryView: View {
             }
             .scrollContentBackground(.hidden)
             .listStyle(.insetGrouped)
-            .navigationTitle("Queue")
+            .background {
+                LinearGradient(colors: [activePalette[0].opacity(0.22), .black.opacity(0.30)], startPoint: .top, endPoint: .bottom)
+                    .ignoresSafeArea()
+            }
+            .navigationTitle(queueEditing == .active ? "Edit queue" : "Queue")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { EditButton().disabled(model.upcoming.isEmpty && queueEditing != .active) }
                 ToolbarItem(placement: .confirmationAction) { Button("Done") { showQueue = false } }
             }
         }
-        .presentationDetents([.medium, .large])
+        .presentationDetents([.fraction(0.64), .large])
         .presentationDragIndicator(.visible)
-        .presentationBackground(.regularMaterial)
+        .presentationBackground(.ultraThinMaterial)
+        .presentationCornerRadius(34)
+        .preferredColorScheme(.dark)
         .tint(libraryAccent)
         .environment(\.editMode, $queueEditing)
         .onDisappear { queueEditing = .inactive }
     }
 
+    @State private var projectImage: UIImage?
+    @State private var projectColors = LibraryArtworkPalette.fallback
+    private var projectCover: String? {
+        guard let track = model.current else { return nil }
+        return releases.first { !$0.folder && $0.cover != nil && $0.track_ids.contains(track.id) }?.cover
+    }
+    private var activeArt: UIImage? { model.embeddedArtwork ?? projectImage }
+    private var activePalette: [Color] { model.embeddedArtwork == nil ? projectColors : model.artworkColors }
+
     private var playerArtwork: some View {
         ZStack {
-            if let image = model.embeddedArtwork {
+            if let image = activeArt {
                 GeometryReader { geometry in
                     Image(uiImage: image).resizable().scaledToFill()
                         .frame(width: geometry.size.width, height: geometry.size.height).clipped()
@@ -1782,32 +1811,47 @@ private enum LibraryArtworkPalette {
 // Only this small background receives animation ticks. Audio, artwork, menus,
 // and the Library list are independent; Reduce Motion stops the animation.
 private struct LibraryArtworkBackdrop: View {
+    let image: UIImage?
     let colors: [Color]
     let playing: Bool
     let compact: Bool
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+
+    private func mesh(_ t: Double) -> MeshGradient {
+        let c = colors.count >= 3 ? colors : LibraryArtworkPalette.fallback
+        let x = Float(0.5 + 0.26 * sin(t))
+        let y = Float(0.5 + 0.27 * cos(t * 0.81))
+        let points: [SIMD2<Float>] = [
+            [0,0], [1-x,0], [1,0],
+            [0,y], [x,y], [1,1-y],
+            [0,1], [x,1], [1,1]
+        ]
+        return MeshGradient(width: 3, height: 3, points: points,
+            colors: [c[0], c[1], c[0], c[2], c[0], c[1], c[1], c[2], c[2]])
+    }
 
     var body: some View {
-        TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: !playing || reduceMotion)) { timeline in
+        TimelineView(.animation(minimumInterval: 1.0 / 24.0, paused: !playing || reduceMotion)) { timeline in
             GeometryReader { geometry in
-                let t = reduceMotion ? 0 : timeline.date.timeIntervalSinceReferenceDate / 8
-                let radius = max(geometry.size.width, geometry.size.height) * (compact ? 0.95 : 0.8)
-                let palette = colors.count >= 3 ? colors : LibraryArtworkPalette.fallback
+                let t = reduceMotion ? 0.0 : timeline.date.timeIntervalSinceReferenceDate / 5
+                let size = geometry.size
                 ZStack {
-                    libraryBackground
-                    LinearGradient(colors: [palette[0].opacity(0.85), palette[1].opacity(0.55), libraryBackground.opacity(0.9)],
-                                   startPoint: .topLeading, endPoint: compact ? .bottomTrailing : .bottom)
-                    RadialGradient(colors: [palette[0].opacity(0.55), .clear],
-                                   center: UnitPoint(x: CGFloat(0.28 + 0.13 * sin(t)), y: CGFloat(0.20 + 0.11 * cos(t))),
-                                   startRadius: 0, endRadius: radius)
-                    RadialGradient(colors: [palette[1].opacity(0.45), .clear],
-                                   center: UnitPoint(x: CGFloat(0.78 + 0.10 * cos(t * 0.8)), y: CGFloat(0.53 + 0.12 * sin(t * 0.8))),
-                                   startRadius: 0, endRadius: radius)
-                    RadialGradient(colors: [palette[2].opacity(0.38), .clear],
-                                   center: UnitPoint(x: CGFloat(0.35 + 0.10 * cos(t * 0.65)), y: 0.86),
-                                   startRadius: 0, endRadius: radius)
-                    Color.black.opacity(compact ? 0.12 : 0.27)
-                }
+                    mesh(t)
+                    if let image, !reduceTransparency {
+                        Image(uiImage: image).resizable().scaledToFill()
+                            .frame(width: size.width, height: size.height)
+                            .clipped()
+                            .blur(radius: compact ? 14 : 50)
+                            .scaleEffect(1.48)
+                            .rotationEffect(.degrees(9 * sin(t * 0.7)))
+                            .offset(x: size.width * CGFloat(0.09 * sin(t)),
+                                    y: size.height * CGFloat(0.08 * cos(t * 0.83)))
+                            .opacity(0.58)
+                    }
+                    LinearGradient(colors: [.black.opacity(0.24), .black.opacity(0.43), .black.opacity(compact ? 0.5 : 0.82)],
+                                   startPoint: .top, endPoint: .bottom)
+                }.frame(width: size.width, height: size.height).clipped()
             }
         }.allowsHitTesting(false).accessibilityHidden(true)
     }
