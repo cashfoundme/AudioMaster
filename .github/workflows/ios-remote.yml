@@ -4,17 +4,33 @@ on:
     branches: [feat/ios-remote-mastering]
     paths: ['mobile/**', 'crates/mastering-cli/**', '.github/workflows/ios-remote.yml']
   workflow_dispatch:
+concurrency:
+  group: ios-remote-${{ github.ref }}
+  cancel-in-progress: true
 permissions:
   contents: read
 jobs:
   build-unsigned-ipa:
-    runs-on: macos-26
+    runs-on: macos-15
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
-      - name: Confirm Xcode and iOS SDK
+      - name: Select Xcode 26 and verify iOS SDK
         run: |
+          set -euo pipefail
+          selected=""
+          for candidate in /Applications/Xcode_26*.app; do
+            if [[ -d "$candidate/Contents/Developer" ]]; then
+              selected="$candidate/Contents/Developer"
+            fi
+          done
+          if [[ -n "$selected" ]]; then
+            sudo xcode-select --switch "$selected"
+          fi
           xcodebuild -version
+          sdk="$(xcrun --sdk iphoneos --show-sdk-version)"
+          echo "iOS SDK: $sdk"
+          [[ "${sdk%%.*}" -ge 26 ]]
           xcodebuild -showsdks
       - name: Build unsigned IPA
         run: bash mobile/ios/build-ipa.sh
