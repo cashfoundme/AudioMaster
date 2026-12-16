@@ -47,6 +47,7 @@ def packaging_stem(value):
     stem = unicodedata.normalize("NFKC", str(value)).casefold().strip()
     stem = re.sub(r"\.(?:wav|flac|mp3|m4a|aac|aiff?|ogg|opus|alac|wma)$", "", stem)
     stem = stem.replace("_", " ")
+    stem = re.sub(r"(?<!un)mastered", " ", stem).strip(" -")
     stem = re.sub(r"(?:[\s-]+(?:mastered|from[\s-]+(?:m4a|mp3|wav|flac|aac|aiff?|ogg|opus|alac)|converted))+$", "", stem)
     return re.sub(r"\s+", " ", stem).strip()
 
@@ -107,6 +108,17 @@ def compare(a, b, af, bf):
     if exact:
         # A full packaging name is stronger than an identical tag or stripped title.
         return (1.0 if same_raw else .97 if len(max(exact, key=len)) >= 4 else .89), close
+    # Download credits often follow the title without a producer tag.
+    if close:
+        source = re.split(r"\s+[–—-]\s+", packaging_stem(a["name"]))[-1]
+        words = re.findall(r"[^\W_]+", source)
+        if words and words[0] == "kankan":
+            words = words[1:]
+        prefix = ""
+        for word in words:
+            prefix += word
+            if len(prefix) >= 5 and prefix in bf and not prefix.isdigit():
+                return .93, True
     if not close:
         return 0.0, False
     similarity = max((SequenceMatcher(None, x, y, autojunk=False).ratio()
@@ -288,7 +300,8 @@ class Catalogue:
                             else:
                                 meta = probe(root, relative) if available else dict(title=path.stem[:240], artist="", duration=None)
                             shown_name = filename[1:-7] if placeholder else filename
-                            found[key] = dict(id=key, kind=kind, relative=relative, name=shown_name, signature=signature,
+                            role = "mastered" if re.search(r"(?<!un)mastered", shown_name, re.I) else kind
+                            found[key] = dict(id=key, kind=role, root_kind=kind, relative=relative, name=shown_name, signature=signature,
                                               available=available, unavailable_reason=reason, size=info.st_size, **meta)
                         except OSError:
                             root_status[kind] = "incomplete"
@@ -300,7 +313,7 @@ class Catalogue:
                 if root_status[kind] == "incomplete":
                     notices.append(f"{kind.capitalize()} folder scan incomplete")
             for record in found.values():
-                if not record["available"] and root_status.get(record["kind"]) != "complete" and record.get("unavailable_reason") == "File not found in latest scan":
+                if not record["available"] and root_status.get(record.get("root_kind", record["kind"])) != "complete" and record.get("unavailable_reason") == "File not found in latest scan":
                     record["unavailable_reason"] = "Folder scan incomplete; file not verified"
             # An iCloud placeholder disappears on materialization. Do not count the
             # old placeholder as missing if its actual audio file now exists.
@@ -448,9 +461,9 @@ class Catalogue:
             if not record or not record["available"]:
                 raise CatalogueError(404, "Audio unavailable")
             try:
-                f = safe_open(self.roots[record["kind"]], record["relative"])
+                f = safe_open(self.roots[record.get("root_kind", record["kind"])], record["relative"])
                 info = os.fstat(f.fileno())
-                if identity(record["kind"], info, record["relative"]) != key or [info.st_size, info.st_mtime_ns] != record["signature"]:
+                if identity(record.get("root_kind", record["kind"]), info, record["relative"]) != key or [info.st_size, info.st_mtime_ns] != record["signature"]:
                     f.close()
                     raise OSError("File changed")
                 return f

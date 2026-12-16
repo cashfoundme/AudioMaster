@@ -941,8 +941,9 @@ struct LibraryView: View {
             VStack(alignment: .leading, spacing: 20) {
                 syncStatus
                 if model.snapshot?.enabled == true {
-                    summary
-                    autoMatchControls
+                    Button { Task { if let api { await model.autoMatch(api) } } } label: {
+                        Label(matching ? "Matching…" : "Auto Match All", systemImage: "wand.and.stars")
+                    }.disabled(!model.online || matching)
                     Button { filter = "all"; query = ""; path.append("tracks") } label: {
                         HStack {
                             Label("All tracks", systemImage: "music.note.list").font(.headline)
@@ -952,11 +953,16 @@ struct LibraryView: View {
                         }.padding(16).background(librarySurface, in: RoundedRectangle(cornerRadius: 18))
                     }.buttonStyle(.plain)
                     HStack {
-                        Text("Collections").font(.title2.bold())
+                        Text("Projects").font(.title2.bold())
                         Spacer()
                         createMenu(in: nil)
                     }
-                    collectionGrid(releases.filter { $0.parent == nil })
+                    collectionGrid(releases.filter { !$0.folder })
+                    if releases.contains(where: { $0.folder && $0.parent == nil }) {
+                        Text("Folders").font(.headline)
+                        collectionGrid(releases.filter { $0.folder && $0.parent == nil })
+                    }
+                    summary
                     Button("Import release tracklists", systemImage: "list.bullet.rectangle") { coverRelease = nil; fileImport = true }.disabled(!canEdit)
                 } else {
                     ContentUnavailableView("Set up your music library", systemImage: "rectangle.stack",
@@ -1089,7 +1095,7 @@ struct LibraryView: View {
     private func folderPage(_ release: LibraryRelease) -> some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
-                HStack { Text("Collections").font(.title2.bold()); Spacer(); createMenu(in: release.id) }
+                HStack { Text("Projects").font(.title2.bold()); Spacer(); createMenu(in: release.id) }
                 collectionGrid(releases.filter { $0.parent == release.id })
                 if !releases.contains(where: { $0.parent == release.id }) { Text("Add an album, EP, single or nested folder.").foregroundStyle(.secondary) }
             }.padding(18)
@@ -1121,7 +1127,7 @@ struct LibraryView: View {
         return List {
             Section {
                 VStack(alignment: .leading, spacing: 10) {
-                    artwork(release).frame(maxWidth: 300).frame(maxWidth: .infinity)
+                    artwork(release).frame(maxWidth: 360).frame(maxWidth: .infinity)
                     Button { focusedRelease = release.id; title = release.title; creation = "rename" } label: {
                         HStack { Text(release.title).font(.largeTitle.bold()); Image(systemName: "pencil").font(.title3).foregroundStyle(libraryAccent) }
                     }.buttonStyle(.plain).disabled(!canEdit)
@@ -1129,7 +1135,7 @@ struct LibraryView: View {
                     HStack {
                         Button { if let first = ordered.first(where: \.available) { play(first, master: false, queue: ordered.filter(\.available)) } } label: { Label("Play", systemImage: "play.fill") }
                             .buttonStyle(.borderedProminent).disabled(!model.online || !ordered.contains(where: \.available))
-                        Button { addTo = release } label: { Label("Add tracks", systemImage: "plus") }.buttonStyle(.bordered).disabled(!canEdit)
+                        Button { addTo = release } label: { Label("Add tracks", systemImage: "plus").frame(maxWidth: .infinity) }.buttonStyle(.bordered).disabled(!canEdit)
                     }
                     HStack {
                         LibraryCoverPicker { item in await updateCover(item, release: release.id) }.disabled(!canEdit)
@@ -1789,6 +1795,8 @@ private struct LibraryArtworkBackdrop: View {
                 let palette = colors.count >= 3 ? colors : LibraryArtworkPalette.fallback
                 ZStack {
                     libraryBackground
+                    LinearGradient(colors: [palette[0].opacity(0.85), palette[1].opacity(0.55), libraryBackground.opacity(0.9)],
+                                   startPoint: .topLeading, endPoint: compact ? .bottomTrailing : .bottom)
                     RadialGradient(colors: [palette[0].opacity(0.55), .clear],
                                    center: UnitPoint(x: CGFloat(0.28 + 0.13 * sin(t)), y: CGFloat(0.20 + 0.11 * cos(t))),
                                    startRadius: 0, endRadius: radius)
@@ -1838,6 +1846,7 @@ private struct MiniLibraryProgress: View {
 
 // Single native presentation, with draft changes committed atomically on Save.
 private struct ProjectMembershipView: View {
+    @State private var projectQuery = ""
     let track: LibraryTrack
     let releases: [LibraryRelease]
     let save: ([String], Int) async -> Bool
@@ -1877,7 +1886,7 @@ private struct ProjectMembershipView: View {
                         ContentUnavailableView("No projects yet", systemImage: "folder.badge.plus",
                                                description: Text("Create an album, EP or single in Library first."))
                     }
-                    ForEach(releases.filter { !$0.folder }) { release in
+                    ForEach(releases.filter { !$0.folder && (projectQuery.isEmpty || $0.title.localizedCaseInsensitiveContains(projectQuery)) }) { release in
                         Button {
                             if selected.contains(release.id) { selected.remove(release.id) }
                             else { selected.insert(release.id) }
@@ -1912,7 +1921,8 @@ private struct ProjectMembershipView: View {
                     }
                 }.padding(20)
             }
-            .navigationTitle("Saved in projects")
+            .navigationTitle("Add to projects")
+            .searchable(text: $projectQuery, prompt: "Find a project")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() }.disabled(saving) }

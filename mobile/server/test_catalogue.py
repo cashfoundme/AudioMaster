@@ -49,6 +49,21 @@ class CatalogueTests(unittest.TestCase):
     def original_row(self):
         return next(t for t in self.catalogue.snapshot()["tracks"] if t["kind"] == "original")
 
+    def test_title_before_credits(self):
+        self.audio("*kankan_-_wherever_yonko__ucondrew_jj.aholics.wav", self.original)
+        self.audio("wherever_mastered.wav", self.mastered)
+        self.scan()
+        self.assertEqual(self.original_row()["status"], "mastered")
+        self.audio("Wherever_other_credits.wav", self.original)
+        self.scan()
+        self.assertEqual(self.original_row()["status"], "review")
+
+    def test_inline_marker(self):
+        self.audio("Wherever.wav", self.original)
+        self.audio("MASTERED_Wherever.wav", self.original)
+        self.scan()
+        self.assertEqual(self.original_row()["status"], "mastered")
+
     def test_matching_rename_and_cache(self):
         first = self.audio("Go Mode!.wav", self.original)
         self.audio("go mode_mastered.wav", self.mastered)
