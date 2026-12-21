@@ -1,3 +1,4 @@
+mod remote;
 mod cloud;
 mod commands;
 mod telemetry;
@@ -14,6 +15,7 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_shell::init())
         .invoke_handler(tauri::generate_handler![
+            remote::remote_bridge,
             commands::analyze_file,
             commands::master_file,
             commands::cancel_mastering,
@@ -48,6 +50,13 @@ pub fn run() {
             // Set project dir env var so mastering-core can find python scripts
             if let Ok(resource_dir) = app.path().resource_dir() {
                 std::env::set_var("MASTERING_PROJECT_DIR", &resource_dir);
+                let runtime = resource_dir.join("studio");
+                if runtime.is_dir() {
+                    std::env::set_var("AUDIOMASTER_RUNTIME", &runtime);
+                    let mut paths = vec![runtime.join("bin"), runtime.join("python/bin")];
+                    paths.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()));
+                    std::env::set_var("PATH", std::env::join_paths(paths)?);
+                }
             }
 
             telemetry::add_breadcrumb("Application started", "lifecycle");

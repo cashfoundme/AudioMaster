@@ -1,0 +1,37 @@
+name: AudioMaster Studio DMG
+on:
+  workflow_dispatch:
+  push:
+    branches: [feat/ios-remote-mastering]
+    paths: ['src/**', 'src-tauri/**', 'crates/mastering-core/**', 'mobile/server/**', 'scripts/studio-mac.sh', '.github/workflows/studio-mac.yml']
+permissions:
+  contents: read
+concurrency:
+  group: studio-mac-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  desktop:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [macos-15, macos-15-intel]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 55
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+      - uses: astral-sh/setup-uv@v6
+      - run: npm ci
+      - run: bash scripts/studio-mac.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: AudioMaster-Studio-${{ matrix.runner }}
+          path: AudioMaster-Studio-*.dmg
+          compression-level: 0
+          if-no-files-found: error

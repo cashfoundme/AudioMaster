@@ -176,6 +176,7 @@ pub struct PresetInfo {
 
 #[derive(Deserialize)]
 pub struct MasterRequest {
+    pub custom: Option<serde_json::Value>,
     pub job_id: Option<String>,
     #[serde(default)]
     pub overwrite: bool,
@@ -335,10 +336,11 @@ fn build_job(request: &MasterRequest) -> Result<(MasteringJob, Config), String> 
         })
     })?;
 
-    let backend: Backend = request
-        .backend
-        .as_deref()
-        .unwrap_or("auto")
+    let engine = match request.backend.as_deref() {
+        Some("bakuage" | "studio") => "native",
+        other => other.unwrap_or("auto"),
+    };
+    let backend: Backend = engine
         .parse()
         .map_err(|e| {
             mastering_error_to_response(MasteringError::InvalidConfig {
@@ -444,8 +446,12 @@ pub async fn master_file(
         .map_err(|_| "Mastering job registry is unavailable".to_string())?
         .insert(job_id.clone(), control.clone());
 
-    let result =
-        pipeline::run_with_control_and_policy(&job, &config, control, request.overwrite).await;
+    let result = if let Some(mode @ ("bakuage" | "studio")) = request.backend.as_deref() {
+        pipeline::custom::render(&job, &config, control, request.overwrite, mode,
+            &request.custom.unwrap_or_default()).await
+    } else {
+        pipeline::run_with_control_and_policy(&job, &config, control, request.overwrite).await
+    };
     if let Ok(mut jobs) = active_jobs().lock() {
         jobs.remove(&job_id);
     }
@@ -518,9 +524,19 @@ pub async fn create_mastering_preview(request: MasterRequest) -> Result<PreviewR
     job.format = Some(AudioFormat::Wav);
     job.bit_depth = Some(32);
     job.dry_run = false;
-    let result = pipeline::run(&job, &config)
-        .await
-        .map_err(|error| mastering_error_to_response(error.into()))?;
+    let result = if let Some(mode @ ("bakuage" | "studio")) = request.backend.as_deref() {
+        let mut settings = request.custom.unwrap_or_default();
+        if mode == "bakuage" {
+            settings["output_format"] = "wav".into();
+        }
+        let control = mastering_core::control::ProcessingControl::default();
+        active_jobs().lock().map_err(|_| "Job registry unavailable")?.insert(preview_id.clone(), control.clone());
+        let result = pipeline::custom::render(&job, &config, control, false, mode, &settings).await;
+        if let Ok(mut jobs) = active_jobs().lock() { jobs.remove(&preview_id); }
+        result
+    } else {
+        pipeline::run(&job, &config).await
+    }.map_err(|error| mastering_error_to_response(error.into()))?;
     let pre = result
         .pre_analysis
         .as_ref()
@@ -794,6 +810,11 @@ pub async fn check_backends() -> Result<Vec<BackendStatus>, String> {
         });
     }
 
+    if std::env::var_os("AUDIOMASTER_RUNTIME").is_some() {
+        for (name, description) in [("Bakuage", "Custom cloud mastering"), ("Studio", "Local Hybrid Demucs mix")] {
+            results.push(BackendStatus { name: name.into(), available: true, description: description.into() });
+        }
+    }
     Ok(results)
 }
 

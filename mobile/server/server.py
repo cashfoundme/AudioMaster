@@ -34,7 +34,7 @@ FORMATS = {"wav": "wav", "aiff": "aiff", "flac": "flac", "mp3": "mp3", "aac": "m
 INPUTS = {"wav", "aiff", "aif", "flac", "mp3", "aac", "m4a", "ogg", "wma"}
 BACKENDS = {"bakuage", "auto", "native", "matchering", "ai", "local-ml"}
 PROVIDERS = {"ollama", "lmstudio", "keyhanstudio", "openai", "anthropic"}
-PROJECT = Path(__file__).resolve().parents[2]
+PROJECT = Path(os.environ.get("MASTERING_PROJECT_DIR") or Path(__file__).resolve().parents[2])
 
 
 class APIError(Exception):
@@ -625,7 +625,7 @@ class Server(ThreadingHTTPServer):
     daemon_threads = True
 
 
-def main():
+def main(desktop=False):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--cli", type=Path, default=PROJECT / "target/release/mastering")
     parser.add_argument("--bind", default="127.0.0.1")
@@ -672,10 +672,17 @@ def main():
                     ["/usr/bin/dns-sd", "-R", f"AudioMaster on {socket.gethostname().split('.')[0]}",
                      "_audiomaster._tcp", "local", str(http.server_port), f"scheme={scheme}"],
                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            print(f"AudioMaster Remote: {scheme}://{args.bind}:{http.server_port}", flush=True)
-            if bridge.pairing:
-                print(f"Pairing code: {bridge.pairing.code} (one use, 5 minutes)", flush=True)
-            print(f"Manual fallback token: {token}\nDo not expose this port to the public internet.", flush=True)
+            if desktop:
+                print(bridge.pairing.code, flush=True)
+                def watch_owner():
+                    sys.stdin.read()
+                    http.shutdown()
+                threading.Thread(target=watch_owner, daemon=True).start()
+            else:
+                print(f"AudioMaster Remote: {scheme}://{args.bind}:{http.server_port}", flush=True)
+                if bridge.pairing:
+                    print(f"Pairing code: {bridge.pairing.code} (one use, 5 minutes)", flush=True)
+                print(f"Manual fallback token: {token}\nDo not expose this port to the public internet.", flush=True)
             try:
                 http.serve_forever()
             except KeyboardInterrupt:
