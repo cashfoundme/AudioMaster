@@ -109,3 +109,7 @@ Update and restart the Mac bridge together with the phone app. In Master choose 
 The Mac creates a random guest credential per job unless BAKUAGE_TOKEN is set in the server environment. Never enter that token on iOS or commit it. The Mac needs internet access and the normal local analysis CLI. Matchering remains a separate backend. Bakuage processes tracks individually without local album normalization or fallback. The bridge submits explicit custom settings, polls preparation and rendering, downloads the service file and runs only analysis on the source and delivery. Download the result in Master to enable full level-matched A/B or use normal export. The comparison gain is playback-only.
 
 The initial controls use loudness −9 LUFS, low-pass true peak −0.5 dB, 1×, automatic mastering at 50%, V2, general preset, 20–20000 Hz, bass preservation enabled, noise reduction off and WAV 16-bit 44100 Hz. Choose WAV for a verifiable PCM bit depth. API contract at https://api.bakuage.com/api_spec.json.
+
+### 0.3.2 (18)
+
+Restart the updated Mac bridge before testing Library availability, artwork and Files imports. In All tracks, long-press a recording and choose Get Info to see its original filename and any scan warning.
