@@ -22,6 +22,20 @@ class CatalogueTests(unittest.TestCase):
         self.state = self.root / "catalogue.json"
         self.catalogue = Catalogue(self.original, self.mastered, self.state)
 
+    def test_partial_listing_rechecks_files(self):
+        path = self.audio("*Kankan_-_Go_prod._example.wav", self.original)
+        self.catalogue.scan()
+        self.assertEqual(self.catalogue.snapshot()["tracks"][0]["title"], "Go")
+        def denied(root, **kwargs):
+            kwargs["onerror"](PermissionError())
+            return []
+        with patch("catalogue.os.walk", denied):
+            self.catalogue.scan()
+            self.assertTrue(self.catalogue.snapshot()["tracks"][0]["available"])
+            path.unlink()
+            self.catalogue.scan()
+            self.assertFalse(self.catalogue.snapshot()["tracks"][0]["available"])
+
     def tearDown(self):
         self.tmp.cleanup()
 
@@ -304,11 +318,22 @@ class CatalogueTests(unittest.TestCase):
         self.edit("match", original=ids[0], master=None)
         self.assertEqual(self.catalogue.state["matches"], {ids[1]: master})
 
+    def test_cloud_import_without_hard_links(self):
+        import errno
+        release = self.edit("create", title="EP", kind="ep")["releases"][0]["id"]
+        source = self.audio("upload", self.root)
+        with patch("catalogue.os.link", side_effect=OSError(errno.ENOTSUP, "Unsupported")), patch("catalogue.probe", return_value=dict(title="upload", artist="", duration=2)):
+            self.catalogue.import_audio(source, "Track.wav", release)
+            self.assertEqual((self.original / "Track.wav").read_bytes(), source.read_bytes())
+
     def test_files_import(self):
         release = self.edit("create", title="EP", kind="ep")["releases"][0]["id"]
         self.audio("source.wav", self.root)
         with patch("catalogue.probe", return_value=dict(title="source", artist="", duration=2)):
             result = self.catalogue.import_audio(self.root/"source.wav", "Song.wav", release)
+            again = self.catalogue.import_audio(self.root/"source.wav", "Song.wav", release)
+            self.assertEqual(again["releases"], result["releases"])
+            self.audio("source.wav", self.root, seconds=3)
             for name in ("Song.wav", "../Song.wav", ".hidden.wav"):
                 with self.assertRaises(CatalogueError):
                     self.catalogue.import_audio(self.root/"source.wav", name, release)

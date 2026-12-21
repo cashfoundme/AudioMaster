@@ -1,4 +1,5 @@
 """Private, read-only audio catalogue; editable release metadata is separate from files."""
+import errno
 import hashlib
 from difflib import SequenceMatcher
 from bisect import bisect_left, bisect_right
@@ -40,6 +41,15 @@ def atomic_json(path, value):
         os.replace(temp, path)
     finally:
         Path(temp).unlink(missing_ok=True)
+
+
+def display_title(value):
+    title = re.sub(r"\.(wav|m4a|mp3|flac|aac|aiff?|ogg|opus|alac|wma)$", "", value, flags=re.I)
+    title = re.sub(r"\s+", " ", title.replace("_", " ")).strip(" *")
+    title = re.sub(r"^(?:kankan\s*[-–—]\s*)", "", title, flags=re.I)
+    title = re.sub(r"(?i)(?:[ -]+(?:mastered|converted|from (?:m4a|mp3|wav|aac|flac|aiff?|ogg|opus|alac)))+$", "", title)
+    title = re.sub(r"(?i)\s+[\[(]?prod\.\s+.*$", "", title)
+    return title.strip() or value
 
 
 def packaging_stem(value):
@@ -260,7 +270,9 @@ class Catalogue:
                     notices.append(f"{kind.capitalize()} folder unavailable")
                     continue
                 count = 0
-                def walk_error(_):
+                def walk_error(error):
+                    if isinstance(error, PermissionError):
+                        notices.append(f"Allow Terminal access to the {kind} folder in Mac Privacy & Security, then refresh.")
                     root_status[kind] = "incomplete"
                 for folder, dirs, files in os.walk(root, followlinks=False, onerror=walk_error):
                     dirs[:] = [d for d in dirs if not d.startswith(".") and not (Path(folder) / d).is_symlink()]
@@ -312,6 +324,22 @@ class Catalogue:
                         break
                 if root_status[kind] == "incomplete":
                     notices.append(f"{kind.capitalize()} folder scan incomplete")
+                    # A provider can refuse enumeration but still allow direct reads.
+                    for key, old in previous.items():
+                        if old.get("root_kind", old["kind"]) != kind or key not in found or found[key]["unavailable_reason"] != "File not found in latest scan":
+                            continue
+                        if old["relative"].endswith(".icloud"):
+                            continue
+                        try:
+                            with safe_open(root, old["relative"]) as stream:
+                                info = os.fstat(stream.fileno())
+                                if (0 < info.st_size <= MAX_AUDIO and time.time() - info.st_mtime >= 2
+                                        and not getattr(info, "st_flags", 0) & getattr(stat, "SF_DATALESS", 0x40000000)
+                                        and identity(kind, info, old["relative"]) == key
+                                        and old["signature"] == [info.st_size, info.st_mtime_ns]):
+                                    found[key] = dict(old, available=True, unavailable_reason=None)
+                        except OSError:
+                            pass
             for record in found.values():
                 if not record["available"] and root_status.get(record.get("root_kind", record["kind"])) != "complete" and record.get("unavailable_reason") == "File not found in latest scan":
                     record["unavailable_reason"] = "Folder scan incomplete; file not verified"
@@ -445,7 +473,7 @@ class Catalogue:
                     for f in masters)
         for row in rows:
             metadata = self.state["track_metadata"].get(row["id"], {})
-            row["title"] = metadata.get("title", row["title"])
+            row["title"] = metadata.get("title", display_title(row["title"]))
             row["notes"] = metadata.get("notes", "")
             row["lyrics"] = metadata.get("lyrics", "")
             measured_id = row["master_id"] or row["id"]
@@ -476,6 +504,14 @@ class Catalogue:
                 raise CatalogueError(409, "File changed or unavailable; refresh the catalogue")
 
     def import_audio(self, source, name, release_id):
+        try:
+            return self._import_audio(source, name, release_id)
+        except PermissionError as exc:
+            raise CatalogueError(403, "Allow Terminal to read and write the Tracks folder in Mac Privacy & Security, then retry.") from exc
+        except OSError as exc:
+            raise CatalogueError(409, f"Mac cannot save to Tracks: {exc.strerror}. Check the folder and free space.") from exc
+
+    def _import_audio(self, source, name, release_id):
         if (not name or name.startswith(".") or Path(name).name != name or
                 len(name.encode()) > 240 or Path(name).suffix.lower() not in AUDIO or
                 any(ord(c) < 32 for c in name) or ".audiomaster-" in name):
@@ -490,6 +526,22 @@ class Catalogue:
             release = next((r for r in draft["releases"] if r["id"] == release_id and r["kind"] != "folder"), None)
             if release is None:
                 raise CatalogueError(404, "Project unavailable")
+            for entry in draft["files"].values():
+                if entry.get("root_kind", entry["kind"]) != "original" or entry["relative"] != name or not entry["available"]:
+                    continue
+                with self.open_audio(entry["id"]) as existing, source.open("rb") as incoming:
+                    while True:
+                        block = existing.read(1024 * 1024)
+                        if block != incoming.read(1024 * 1024):
+                            raise CatalogueError(409, "Different audio already uses this filename. Rename the incoming file.")
+                        if not block:
+                            break
+                if entry["id"] not in release["track_ids"]:
+                    release["track_ids"].append(entry["id"])
+                    draft["revision"] += 1
+                    atomic_json(self.state_path, draft)
+                    self.state = draft
+                return self.snapshot()
             if len(draft["files"]) >= MAX_FILES:
                 raise CatalogueError(413, "Library is full")
             root = os.open(self.roots["original"], os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
@@ -501,7 +553,22 @@ class Catalogue:
                     out.flush()
                     os.fsync(out.fileno())
                 try:
-                    os.link(temp, name, src_dir_fd=root, dst_dir_fd=root, follow_symlinks=False)
+                    try:
+                        os.link(temp, name, src_dir_fd=root, dst_dir_fd=root, follow_symlinks=False)
+                    except OSError as exc:
+                        if exc.errno not in (errno.EPERM, errno.ENOTSUP, errno.EXDEV, errno.ENOSYS):
+                            raise
+                        # Cloud-backed folders may reject hard links. Reserve the
+                        # destination exclusively while holding the scan lock.
+                        dest = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=root)
+                        try:
+                            with os.fdopen(dest, "wb") as out, source.open("rb") as audio:
+                                shutil.copyfileobj(audio, out, length=1024*1024)
+                                out.flush()
+                                os.fsync(out.fileno())
+                        except Exception:
+                            os.unlink(name, dir_fd=root)
+                            raise
                 except FileExistsError:
                     raise CatalogueError(409, "Filename already exists. Choose it from Library or rename the incoming copy.")
                 try:

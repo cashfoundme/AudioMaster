@@ -397,7 +397,7 @@ final class LibraryModel: NSObject, ObservableObject, @preconcurrency AVAudioPla
         } catch {
             guard !Task.isCancelled, expected == generation else { return }
             online = false
-            if refresh { self.error = error.localizedDescription }
+            if refresh || self.error == nil && snapshot == nil { self.error = error.localizedDescription }
         }
     }
 
@@ -940,6 +940,7 @@ struct LibraryView: View {
     @State private var delivery: DeliverySheet?
     @State private var fileImport = false
     @State private var coverRelease: String?
+    @State private var pickingArtwork = false
     @State private var shareAudio: URL?
     @State private var showQueue = false
     @State private var queueHeight: PresentationDetent = .fraction(0.64)
@@ -1053,7 +1054,11 @@ struct LibraryView: View {
                 }
             }
         }
-        .fileImporter(isPresented: $fileImport, allowedContentTypes: coverRelease == nil ? [.json] : [.image], onCompletion: importDocument)
+        .fileImporter(isPresented: $fileImport, allowedContentTypes: [.json]) { importDocument($0, release: nil) }
+        .fileImporter(isPresented: $pickingArtwork, allowedContentTypes: [.image]) { result in
+            importDocument(result, release: coverRelease)
+            coverRelease = nil
+        }
         .alert(creation == "rename" ? "Rename collection" : "New \(creation ?? "collection")", isPresented: Binding(
             get: { creation != nil }, set: { if !$0 { creation = nil } })) {
             TextField("Name", text: $title)
@@ -1099,9 +1104,7 @@ struct LibraryView: View {
                     }
             }.presentationDetents([.medium, .large])
         }
-    private func importDocument(_ result: Result<URL, Error>) {
-            let release = coverRelease
-            coverRelease = nil
+    private func importDocument(_ result: Result<URL, Error>, release: String?) {
             do {
                 let url = try result.get()
                 let accessed = url.startAccessingSecurityScopedResource()
@@ -1168,7 +1171,7 @@ struct LibraryView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 20) {
                 if model.snapshot?.enabled == true {
-                    if !model.online || model.snapshot?.scanning == true { syncStatus }
+                    if !model.online || !inventoryComplete || model.snapshot?.notice.isEmpty == false || model.snapshot?.scanning == true { syncStatus }
                     HStack {
                         Image(systemName: "magnifyingglass")
                         TextField("Songs, artists, projects", text: $search)
@@ -1409,7 +1412,7 @@ struct LibraryView: View {
                     }.buttonStyle(.bordered).disabled(!canEdit)
                     DisclosureGroup("Project artwork") {
                         LibraryCoverPicker { item in await updateCover(item, release: release.id) }
-                        Button("Cover from Files", systemImage: "folder") { coverRelease = release.id; fileImport = true }
+                        Button("Cover from Files", systemImage: "folder") { coverRelease = release.id; pickingArtwork = true }
                     }.font(.subheadline).buttonStyle(.borderless).disabled(!canEdit)
                 }.padding(.vertical, 8)
             }.listRowBackground(Color.clear).listRowSeparator(.hidden)
@@ -1467,10 +1470,31 @@ struct LibraryView: View {
     }
 
     private var filtered: [LibraryTrack] {
-        tracks.filter { track in
+        let candidates = tracks.filter { track in
             matchesFilter(track) &&
             (query.isEmpty || [track.title, track.artist, track.name, track.relative].contains(where: { $0.localizedCaseInsensitiveContains(query) }))
         }
+        guard filter == "all" else { return candidates }
+        var rows = [LibraryTrack]()
+        var groups = [String: [Int]]()
+        for track in candidates {
+            guard let duration = track.duration else { rows.append(track); continue }
+            let key = [track.artist, track.title].joined(separator: "\u{0}").lowercased()
+            if let index = groups[key]?.first(where: { abs((rows[$0].duration ?? -1) - duration) <= 0.35 }) {
+                func rank(_ item: LibraryTrack) -> Int {
+                    var score = model.canPlay(item) ? 16 : 0
+                    if item.master_id != nil { score += 8 }
+                    if item.isOriginal { score += 4 }
+                    if item.name.lowercased().hasSuffix(".wav") { score += 2 }
+                    return score
+                }
+                if rank(track) > rank(rows[index]) { rows[index] = track }
+            } else {
+                groups[key, default: []].append(rows.count)
+                rows.append(track)
+            }
+        }
+        return rows
     }
 
     private var catalogue: some View {
@@ -1551,7 +1575,11 @@ struct LibraryView: View {
             Button { trackActions = TrackActionTarget(track: track, queue: queue, release: release) } label: {
                 Image(systemName: "ellipsis").frame(width: 44, height: 44).contentShape(Rectangle())
             }.buttonStyle(.plain).accessibilityLabel("Actions for " + track.title)
-        }.frame(minHeight: 52).listRowInsets(EdgeInsets(top: 4, leading: 16, bottom: 4, trailing: 6))
+        }.contentShape(Rectangle())
+            .contextMenu {
+                Button("Get Info", systemImage: "info.circle") { detailTrack = track }
+            }
+            .frame(minHeight: 52).listRowInsets(EdgeInsets(top: 4, leading: 16, bottom: 4, trailing: 6))
             .listRowBackground(Color.clear).listRowSeparator(.hidden)
     }
 
@@ -1593,7 +1621,7 @@ struct LibraryView: View {
                     Button("Rename track", systemImage: "pencil") { afterTrackActions { editTrack(track, notes: false) } }.disabled(!canEdit)
                     Button("Notes", systemImage: "note.text") { afterTrackActions { editTrack(track, notes: true) } }.disabled(!canEdit)
                     Button("Synced lyrics", systemImage: "quote.bubble") { afterTrackActions { lyricTrack = track } }
-                    Button("Track information", systemImage: "info.circle") { afterTrackActions { detailTrack = track } }
+                    Button("Get Info", systemImage: "info.circle") { afterTrackActions { detailTrack = track } }
                     Button("Saved in projects", systemImage: "bookmark") { afterTrackActions { assignTrack = track } }.disabled(!canEdit)
                     if track.isOriginal { Button("Review / correct match", systemImage: "link") { afterTrackActions { matchTrack = track } }.disabled(!canEdit) }
                 }
@@ -1713,7 +1741,8 @@ struct LibraryView: View {
             List {
                 Section("Recording") {
                     LabeledContent("Title", value: track.title)
-                    LabeledContent("File", value: track.name)
+                    LabeledContent("Original filename", value: track.name)
+                    if let reason = track.unavailable_reason { Text(reason).foregroundStyle(.orange) }
                     LabeledContent("Artist", value: track.artist.isEmpty ? "Unknown" : track.artist)
                     LabeledContent("Duration", value: track.duration.map(durationText) ?? "Unknown")
                     LabeledContent("Status", value: track.statusLabel)

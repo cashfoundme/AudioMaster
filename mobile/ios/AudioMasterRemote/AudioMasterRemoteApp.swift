@@ -850,12 +850,12 @@ struct WorkspaceView: View {
             }.tabItem { Label("Mac", systemImage: "desktopcomputer") }.tag(2)
         }
         .preferredColorScheme(.dark)
-        .tabViewBottomAccessory {
+        .overlay(alignment: .bottom) {
             if tab != 3, let track = library.current {
                 LibraryDock(model: library, track: track) {
                     tab = 3
                     DispatchQueue.main.async { expandLibrary = true }
-                }
+                }.padding(.bottom, 64)
             }
         }
         .onAppear {
