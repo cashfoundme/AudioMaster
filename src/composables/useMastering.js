@@ -22,6 +22,15 @@ const state = reactive({
 
   // Master options
   selectedBackend: "auto",
+  studio: { bass: 2.5, presence: 2, space: 10, target: -10, depth: 24 },
+  bakuage: {
+    target_loudness_mode: "loudness", target_loudness: -9,
+    ceiling_mode: "lowpass_true_peak", ceiling: -0.5, oversample: 1,
+    mastering: true, mastering_matching_level: 0.5, mastering_algorithm: "v2",
+    preset: "general", low_cut_freq: 20, high_cut_freq: 20000,
+    bass_preservation: true, noise_reduction: false, output_format: "wav",
+    bit_depth: 16, sample_rate: 44100,
+  },
   selectedPreset: "streaming",
   selectedProvider: "ollama",
   bitDepth: 24,
@@ -183,19 +192,22 @@ async function analyzeSelected() {
 function buildRequest(track, outputPath) {
   const jobId = globalThis.crypto?.randomUUID?.() || `job-${Date.now()}-${track.id}`;
   state.currentJobId = jobId;
+  const cloud = state.selectedBackend === "bakuage";
+  const studio = state.selectedBackend === "studio";
   return {
     job_id: jobId,
     overwrite: false,
     input_path: track.path,
     output_path: outputPath || null,
-    reference_path: state.referenceFile || null,
+    reference_path: studio ? null : state.referenceFile || null,
+    custom: cloud ? { ...state.bakuage } : studio ? { ...state.studio } : null,
     backend: state.selectedBackend,
     ai_provider: state.selectedBackend === "ai" ? state.selectedProvider : null,
     lmstudio_model: state.selectedProvider === "lmstudio" ? state.selectedLmStudioModel || null : null,
-    bit_depth: state.bitDepth,
-    format: state.outputFormat,
+    bit_depth: cloud ? state.bakuage.bit_depth : studio ? state.studio.depth : state.bitDepth,
+    format: cloud ? state.bakuage.output_format : studio ? "wav" : state.outputFormat,
     target_lufs: state.targetLufs,
-    preset: state.selectedPreset,
+    preset: cloud || studio ? null : state.selectedPreset,
     no_limiter: state.noLimiter,
   };
 }
@@ -253,6 +265,7 @@ async function masterTrack(track, outputPath) {
 
 async function cancelMastering() {
   if (!state.currentJobId) return;
+  state.cancelRequested = true;
   await invoke("cancel_mastering", { jobId: state.currentJobId });
   state.processingMessage = "Cancelling safely...";
 }
@@ -263,6 +276,7 @@ async function createPreview(track = selectedTrack.value) {
   state.processingMessage = "Creating level-matched preview...";
   state.processingProgress = 0;
   try {
+    await ensureProgressListener();
     const request = buildRequest(track, null);
     const preview = await invoke("create_mastering_preview", { request });
     state.preview = {
@@ -282,6 +296,7 @@ async function createPreview(track = selectedTrack.value) {
 
 async function masterAll() {
   state.processing = true;
+  state.cancelRequested = false;
   state.error = null;
   state.lastWarnings = [];
   const targets = state.tracks.filter(
@@ -291,6 +306,7 @@ async function masterAll() {
     state.processingMessage = `Mastering ${i + 1} of ${targets.length}: ${targets[i].name}`;
     state.processingProgress = ((i + 1) / targets.length) * 100;
     await masterTrack(targets[i]);
+    if (state.cancelRequested) break;
   }
   state.processing = false;
   state.processingMessage = "";

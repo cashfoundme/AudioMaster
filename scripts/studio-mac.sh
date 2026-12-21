@@ -14,7 +14,7 @@ ditto "$("$python" -c 'import sys;print(sys.prefix)')" "$runtime/python"
 py="$runtime/python/bin/python3"
 version=2.6.0
 if [[ "$arch" == x86_64 ]]; then version=2.2.2; fi
-uv pip install --break-system-packages --python "$py" --link-mode copy 'numpy<2' "torch==$version" "torchaudio==$version" pedalboard==0.9.17 matchering==2.0.6 certifi
+uv pip install --break-system-packages --python "$py" --link-mode copy --only-binary :all: numpy==1.26.4 numba==0.61.2 llvmlite==0.44.0 scipy==1.13.1 scikit-learn==1.5.2 "torch==$version" "torchaudio==$version" pedalboard==0.9.17 matchering==2.0.6 certifi
 npm install --prefix "$tmp/tools" --no-audit --no-fund "@ffmpeg-installer/darwin-$npm_arch" "@ffprobe-installer/darwin-$npm_arch"
 cp "$tmp/tools/node_modules/@ffmpeg-installer/darwin-$npm_arch/ffmpeg" "$runtime/bin/"
 cp "$tmp/tools/node_modules/@ffprobe-installer/darwin-$npm_arch/ffprobe" "$runtime/bin/"

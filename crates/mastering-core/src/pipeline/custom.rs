@@ -58,7 +58,10 @@ pub async fn execute(payload: Value, control: &ProcessingControl) -> Result<()> 
 pub async fn render(job: &MasteringJob, config: &Config, control: ProcessingControl,
                     overwrite: bool, mode: &str, settings: &Value) -> Result<MasteringResult> {
     validate_input(&job.input_path)?;
-    let output = job.resolved_output_path(config);
+    let mut output = job.resolved_output_path(config);
+    if job.output_path.is_none() && settings["output_format"] == "aac" {
+        output.set_extension("aac");
+    }
     let extension = output.extension().and_then(|s| s.to_str()).unwrap_or("");
     let requested = if mode == "studio" { "wav" } else { settings["output_format"].as_str().unwrap_or("") };
     anyhow::ensure!(extension == requested && matches!(extension, "wav" | "mp3" | "aac"),

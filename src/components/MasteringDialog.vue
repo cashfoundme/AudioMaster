@@ -1,5 +1,6 @@
 <script setup>
-import { watch } from "vue";
+import StudioControls from "./StudioControls.vue";
+import { computed, watch } from "vue";
 import { useLmStudio } from "../composables/useLmStudio.js";
 
 const props = defineProps({
@@ -9,7 +10,8 @@ const props = defineProps({
   state: Object,
 });
 
-const emit = defineEmits(["close", "master"]);
+const emit = defineEmits(["close", "master", "reference", "preview"]);
+const custom = computed(() => ["bakuage", "studio"].includes(props.state.selectedBackend));
 
 const { state: lm, refresh } = useLmStudio();
 
@@ -44,6 +46,38 @@ function modelLabel(m) {
         </div>
 
         <div class="dialog-body">
+          <!-- Backend -->
+          <div class="form-group">
+            <label class="form-label">Backend</label>
+            <div class="backend-grid">
+              <button
+                class="backend-card"
+                :class="{ active: state.selectedBackend === 'auto' }"
+                @click="state.selectedBackend = 'auto'"
+              >
+                <span class="backend-name">Auto</span>
+                <span class="backend-desc">Best available</span>
+              </button>
+              <button
+                v-for="b in backends"
+                :key="b.name"
+                class="backend-card"
+                :class="{
+                  active: state.selectedBackend === b.name.toLowerCase(),
+                  unavailable: !b.available,
+                }"
+                @click="b.available ? (state.selectedBackend = b.name.toLowerCase()) : null"
+              >
+                <span class="backend-name">{{ b.name }}</span>
+                <span class="backend-status" :class="{ ok: b.available }">
+                  {{ b.name === 'Studio' ? 'Local Demucs' : b.name === 'Bakuage' ? 'Cloud' : b.available ? 'Ready' : 'N/A' }}
+                </span>
+              </button>
+            </div>
+          </div>
+
+          <StudioControls v-if="custom" :state="state" @reference="emit('reference')" />
+          <template v-else>
           <!-- Preset -->
           <div class="form-group">
             <label class="form-label">Preset</label>
@@ -83,36 +117,6 @@ function modelLabel(m) {
                 <input v-model.number="track.albumOffsetLu" class="form-input" type="number" min="-3" max="3" step="0.25" aria-label="Per-track loudness adjustment in LU" />
                 <span>LU</span>
               </label>
-            </div>
-          </div>
-
-          <!-- Backend -->
-          <div class="form-group">
-            <label class="form-label">Backend</label>
-            <div class="backend-grid">
-              <button
-                class="backend-card"
-                :class="{ active: state.selectedBackend === 'auto' }"
-                @click="state.selectedBackend = 'auto'"
-              >
-                <span class="backend-name">Auto</span>
-                <span class="backend-desc">Best available</span>
-              </button>
-              <button
-                v-for="b in backends"
-                :key="b.name"
-                class="backend-card"
-                :class="{
-                  active: state.selectedBackend === b.name.toLowerCase(),
-                  unavailable: !b.available,
-                }"
-                @click="b.available ? (state.selectedBackend = b.name.toLowerCase()) : null"
-              >
-                <span class="backend-name">{{ b.name }}</span>
-                <span class="backend-status" :class="{ ok: b.available }">
-                  {{ b.available ? 'Ready' : 'N/A' }}
-                </span>
-              </button>
             </div>
           </div>
 
@@ -189,9 +193,11 @@ function modelLabel(m) {
               <span class="toggle-text">Disable limiter</span>
             </label>
           </div>
+          </template>
         </div>
 
         <div class="dialog-footer">
+          <button v-if="custom" class="btn btn-ghost" @click="emit('preview')">Preview 30s</button>
           <button class="btn btn-ghost" @click="emit('close')">Cancel</button>
           <button class="btn btn-primary" @click="emit('master')">
             Start Mastering
