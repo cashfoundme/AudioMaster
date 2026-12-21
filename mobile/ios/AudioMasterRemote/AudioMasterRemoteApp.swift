@@ -966,7 +966,7 @@ struct WorkspaceView: View {
                         }.disabled(model.downloading.contains(id) || model.transfersActive)
                     }
                 }
-                Text("A/B uses the track selected in Workspace.").font(.subheadline).foregroundStyle(.secondary)
+                Text("A/B uses the track selected in Studio.").font(.subheadline).foregroundStyle(.secondary)
                 jobCard
             }.padding(16)
         }.background(StudioGrid(adaptive: true)).tint(masterAccent)
@@ -1247,16 +1247,22 @@ struct WorkspaceView: View {
             Text("Frequency balance").font(.caption.weight(.medium))
             HStack(alignment: .bottom, spacing: 6) {
                 ForEach(["sub_bass", "bass", "low_mid", "mid", "upper_mid", "presence", "brilliance"], id: \.self) { key in
-                    let db = analysis.frequency_bands[key] ?? nil
-                    VStack(spacing: 4) {
-                        Text(metric(db, "")).font(.caption2.monospacedDigit()).lineLimit(1)
-                        RoundedRectangle(cornerRadius: 4).fill(spectrumColor(key))
-                            .frame(height: CGFloat(max(3, min(70, ((db ?? -60) + 60) / 60 * 70))))
-                        Text(["sub_bass": "Sub", "low_mid": "Low mid", "upper_mid": "High mid", "brilliance": "Air"][key] ?? key.capitalized).font(.caption2).lineLimit(2).multilineTextAlignment(.center).accessibilityLabel(key.replacingOccurrences(of: "_", with: " "))
-                    }.frame(maxWidth: .infinity)
+                    spectrumBand(key, db: analysis.frequency_bands[key] ?? nil)
                 }
             }
         }
+    }
+
+    private func spectrumBand(_ key: String, db: Double?) -> some View {
+        let titles = ["sub_bass": "Sub", "low_mid": "Low mid", "upper_mid": "High mid", "brilliance": "Air"]
+        let scaled: Double = ((db ?? -60.0) + 60.0) * (70.0 / 60.0)
+        let height = CGFloat(max(3.0, min(70.0, scaled)))
+        return VStack(spacing: 4) {
+            Text(metric(db, "")).font(.caption2.monospacedDigit()).lineLimit(1)
+            RoundedRectangle(cornerRadius: 4).fill(spectrumColor(key)).frame(height: height)
+            Text(titles[key] ?? key.capitalized).font(.caption2).lineLimit(2)
+                .multilineTextAlignment(.center).accessibilityLabel(key.replacingOccurrences(of: "_", with: " "))
+        }.frame(maxWidth: .infinity)
     }
 
     private func spectrumColor(_ key: String) -> Color {
@@ -1478,13 +1484,13 @@ struct WorkspaceView: View {
             }
             Text("Personalized suggestions for a cleaner master. These estimates are guidance, not settings enforced by the engine.").font(.body).foregroundStyle(.secondary)
             if model.tracks.isEmpty {
-                Text("Import tracks in Workspace to get recommendations.").font(.subheadline).foregroundStyle(.secondary)
+                Text("Import tracks in Studio to get recommendations.").font(.subheadline).foregroundStyle(.secondary)
             } else {
                 let sources = model.tracks.indices.compactMap { index in
                     model.results.first(where: { $0.index == index })?.source?.lufs_integrated
                 }
                 if sources.count != model.tracks.count || sources.contains(where: { !$0.isFinite }) {
-                    Text("Analyze all tracks in Workspace for measured recommendations. Album targets require every track's loudness.").font(.subheadline).foregroundStyle(.secondary)
+                    Text("Analyze all tracks in Studio for measured recommendations. Album targets require every track's loudness.").font(.subheadline).foregroundStyle(.secondary)
                 }
                 ForEach(Array(model.tracks.enumerated()), id: \.element.id) { index, track in
                     trackRecommendation(index: index, track: track, sources: sources)

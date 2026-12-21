@@ -1,6 +1,6 @@
 # AudioMaster Remote (iOS / iPadOS prototype)
 
-This independent fork keeps mastering, verification, Matchering and Python on the Mac. The native SwiftUI client uses the AudioMaster palette and workflow with system Liquid Glass controls (iOS 26+). It does not contain a second DSP engine, stem mixer, embedded Python or an LLM.
+This independent fork keeps native mastering, verification, Matchering and Python on the Mac. The native SwiftUI client uses the AudioMaster palette and workflow with system Liquid Glass controls (iOS 26+). It does not contain a second DSP engine, stem mixer, embedded Python or an LLM.
 
 ## Start on the Mac
 
@@ -87,7 +87,7 @@ Library is a separate native tab. To opt in, double-click `mobile/Configure-Libr
 - A unique high-confidence filename/metadata match and similar measured duration produce a **matched master**; that is not proof of recording identity or quality. Conversion and mastering suffixes, uploader prefixes, producer credits, and small typos are handled. Ambiguous names, missing durations, competing recordings and alternate versions require review; manual corrections persist. Source files, including iCloud placeholders, can be unavailable; downloading/materializing those files is left to macOS.
 - Create and nest collections, add catalogue tracks, drag/reorder or use Edit, rename display titles, add notes, move collections, select cover photos or Files, search/filter by mastering status, and use the Library mini-player. Playback downloads one selected file to a temporary iPhone folder (up to 512 MiB), through the existing authenticated connection; iOS-supported codecs only. The expanded record player shows a measured waveform, supports a playback queue, and can switch original/master at the same position, without loudness matching. Master retains its level-matched A/B. Playback continues across tabs in 0.3.1.
 - Use **Open in Workspace** to stage a new mastering input. On completion, **Save masters to Mac Library** explicitly copies delivered audio into the selected mastered folder, without overwriting an existing filename. Delivered LUFS/true-peak/target measurements are recorded privately for newly archived copies. No automatic file moves, renames, or deletion occur. Release organization edits metadata, not disk files.
-- Last synced metadata and thumbnails are cached per pairing on the iPhone for offline browsing. Editing, audio download and new playback require the paired server. Existing HTTP LAN security instructions still apply; do not expose the Mac server to the public internet.
+- Last synced metadata and thumbnails are cached per pairing on the iPhone for offline browsing. Editing and downloads require the paired server. Choose Download original from a track menu for offline playback in Downloads. Remove download frees the local copy. Existing HTTP LAN security instructions still apply; do not expose the Mac server to the public internet.
 - Release dates, distributor integrations, external site syncing, fingerprint-based matching, automatic cover extraction and continuous streaming from an offline Mac are not included in this first Library build.
 
 - Import ordered release tracklists from a JSON array of objects with `title`, `kind` (album/ep/single) and `tracks` (array of titles). Unique local matches are assigned, ambiguous/missing names remain visible for review; existing manual track orders are preserved.
@@ -98,7 +98,7 @@ Library is a separate native tab. To opt in, double-click `mobile/Configure-Libr
 
 - Library playback supports native iOS background audio, Lock Screen and Control Center Now Playing controls, and system-managed Dynamic Island media presentation on supported devices. The player preloads at most one upcoming temporary file, advances on audio completion, and pauses if headphones are disconnected. The editable Queue separates the current track from Up Next; reorder, remove or clear upcoming entries without modifying a release or the audio files. Playing audio survives app backgrounding and screen lock; starting Studio playback pauses Library audio to isolate mastering comparisons. If the Mac goes offline, playback can continue only for audio already downloaded.
 
-### Remote 0.3.1 (build 16)
+### Remote 0.3.1 (build 17)
 
 Library opens first. Search across tracks and collections, switch grid/list layout, pin projects by holding a cover, and favorite tracks in the action menu or player. Recents, favorites and pins are device-local per pairing. Tab changes keep playback going. Starting Studio audio or an A/B comparison pauses Library and retains the queue. Press play in the mini-player to return. Original/master switching in Library preserves playback time. Use Master for level-matched comparison.
 

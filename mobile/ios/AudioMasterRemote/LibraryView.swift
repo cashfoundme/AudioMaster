@@ -103,12 +103,69 @@ private struct TrackActionTarget: Identifiable {
 }
 
 @MainActor
-final class LibraryModel: NSObject, ObservableObject, AVAudioPlayerDelegate {
+final class LibraryModel: NSObject, ObservableObject, @preconcurrency AVAudioPlayerDelegate {
     var beforePlayback: (() -> Void)?
     private var deferredStart = false
     @Published private(set) var recent: [String] = []
     @Published private(set) var favorites: [String] = []
     @Published private(set) var pins: [String] = []
+
+    @Published private(set) var downloads = Set<String>()
+    @Published private(set) var saving = Set<String>()
+
+    private func savedURL(_ id: String) -> URL? {
+        guard let root = cacheURL?.deletingLastPathComponent() else { return nil }
+        let file = SHA256.hash(data: Data(id.utf8)).map { String(format: "%02x", $0) }.joined()
+        return root.appendingPathComponent(key, isDirectory: true).appendingPathComponent(file)
+    }
+
+    func canPlay(_ track: LibraryTrack) -> Bool {
+        downloads.contains(track.id) || (online && track.available)
+    }
+
+    func toggleDownload(_ track: LibraryTrack, api: RemoteAPI) async {
+        guard let url = savedURL(track.id), !saving.contains(track.id) else { return }
+        let expected = generation
+        saving.insert(track.id)
+        defer { if generation == expected { saving.remove(track.id) } }
+        do {
+            if downloads.contains(track.id) {
+                if FileManager.default.fileExists(atPath: url.path) { try FileManager.default.removeItem(at: url) }
+                downloads.remove(track.id)
+            } else {
+                let temp = try await api.libraryAudio(track.id, name: track.name)
+                defer { removeAudio(temp) }
+                guard expected == generation else { return }
+                var folder = url.deletingLastPathComponent()
+                try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+                var attrs = URLResourceValues()
+                attrs.isExcludedFromBackup = true
+                try folder.setResourceValues(attrs)
+                try FileManager.default.moveItem(at: temp, to: url)
+                downloads.insert(track.id)
+            }
+            UserDefaults.standard.set(Array(downloads), forKey: key + ".downloads")
+        } catch {
+            if expected == generation { self.error = error.localizedDescription }
+        }
+    }
+
+    // The active player owns only a disposable hard link, never the saved original.
+    private func playableURL(_ id: String, name: String, api: RemoteAPI) async throws -> URL {
+        if downloads.contains(id), let url = savedURL(id), FileManager.default.fileExists(atPath: url.path) {
+            let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            let link = folder.appendingPathComponent("audio").appendingPathExtension((name as NSString).pathExtension)
+            do {
+                try FileManager.default.linkItem(at: url, to: link)
+                return link
+            } catch {
+                try? FileManager.default.removeItem(at: folder)
+                throw error
+            }
+        }
+        return try await api.libraryAudio(id, name: name)
+    }
 
     func favorite(_ id: String) {
         favorites = favorites.contains(id) ? favorites.filter { $0 != id } : [id] + favorites
@@ -299,6 +356,8 @@ final class LibraryModel: NSObject, ObservableObject, AVAudioPlayerDelegate {
         editing = false
         autoMatching = false
         key = next
+        saving = []
+        downloads = Set(UserDefaults.standard.stringArray(forKey: key + ".downloads") ?? [])
         recent = UserDefaults.standard.stringArray(forKey: key + ".recent") ?? []
         favorites = UserDefaults.standard.stringArray(forKey: key + ".favorites") ?? []
         pins = UserDefaults.standard.stringArray(forKey: key + ".pins") ?? []
@@ -432,7 +491,7 @@ final class LibraryModel: NSObject, ObservableObject, AVAudioPlayerDelegate {
         playbackTask = Task {
             defer { if playbackID == request { endTransferTask() } }
             do {
-                let url = try await api.libraryAudio(id, name: name)
+                let url = try await playableURL(id, name: name, api: api)
                 guard !Task.isCancelled, playbackID == request else { removeAudio(url); return }
                 try startAudio(url, resume: resume, request: request)
             } catch {
@@ -521,7 +580,7 @@ final class LibraryModel: NSObject, ObservableObject, AVAudioPlayerDelegate {
         let expected = prefetchID
         prefetchTask = Task {
             do {
-                let url = try await api.libraryAudio(id, name: name)
+                let url = try await playableURL(id, name: name, api: api)
                 guard !Task.isCancelled, prefetchID == expected else { removeAudio(url); return }
                 prefetched = CachedAudio(trackID: next.id, master: master, url: url)
             } catch {
@@ -1070,10 +1129,13 @@ struct LibraryView: View {
     }
 
     private var libraryShortcuts: some View {
-        HStack {
-            Button("All tracks", systemImage: "music.note.list") { filter = "all"; query = ""; path.append("tracks") }
-            Button("Favorites", systemImage: "heart.fill") { filter = "favorites"; query = ""; path.append("tracks") }
-        }.buttonStyle(.bordered).tint(libraryAccent)
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack {
+                Button("All tracks", systemImage: "music.note.list") { filter = "all"; query = ""; path.append("tracks") }
+                Button("Downloads", systemImage: "arrow.down.circle") { filter = "downloads"; query = ""; path.append("tracks") }
+                Button("Favorites", systemImage: "heart.fill") { filter = "favorites"; query = ""; path.append("tracks") }
+            }.buttonStyle(.bordered).tint(libraryAccent)
+        }
     }
 
     @ViewBuilder private var recentShelf: some View {
@@ -1088,7 +1150,7 @@ struct LibraryView: View {
                                 artwork(memberships(track).first).frame(width: 94, height: 94)
                                 Text(track.title).lineLimit(1).font(.caption.bold())
                             }.frame(width: 94)
-                        }.buttonStyle(.plain).disabled(!model.online || !track.available)
+                        }.buttonStyle(.plain).disabled(!model.canPlay(track))
                     }
                 }
             }
@@ -1243,7 +1305,7 @@ struct LibraryView: View {
     private func collectionGrid(_ items: [LibraryRelease]) -> some View {
         LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 14), count: listLayout ? 1 : 2), spacing: 18) {
             ForEach(items) { release in
-                let rows = release.track_ids.compactMap { id in tracks.first { $0.id == id && $0.available } }
+                let rows = release.track_ids.compactMap { id in tracks.first { $0.id == id && model.canPlay($0) } }
                 let layout = listLayout ? AnyLayout(HStackLayout(spacing: 12)) : AnyLayout(VStackLayout(alignment: .leading, spacing: 8))
                 layout {
                     ZStack(alignment: .bottomTrailing) {
@@ -1252,7 +1314,7 @@ struct LibraryView: View {
                             Button { play(first, master: false, queue: rows) } label: {
                                 Image(systemName: "play.fill").frame(width: 38, height: 38)
                                     .background(.black.opacity(0.65), in: Circle())
-                            }.buttonStyle(.plain).padding(6).disabled(!model.online)
+                            }.buttonStyle(.plain).padding(6)
                                 .accessibilityLabel("Play " + release.title)
                         }
                     }.frame(width: listLayout ? 66 : nil)
@@ -1326,24 +1388,29 @@ struct LibraryView: View {
             Section {
                 VStack(alignment: .leading, spacing: 10) {
                     artwork(release).frame(maxWidth: 360).frame(maxWidth: .infinity)
-                    Button { focusedRelease = release.id; title = release.title; creation = "rename" } label: {
-                        HStack { Text(release.title).font(.largeTitle.bold()); Image(systemName: "pencil").font(.title3).foregroundStyle(libraryAccent) }
-                    }.buttonStyle(.plain).disabled(!canEdit)
-                    Text("\(release.kind.uppercased()) · \(ordered.count) tracks · \(durationText(ordered.compactMap(\.duration).reduce(0, +)))").foregroundStyle(.secondary)
                     HStack {
-                        Button { if let first = ordered.first(where: \.available) { play(first, master: false, queue: ordered.filter(\.available)) } } label: { Label("Play", systemImage: "play.fill") }
-                            .buttonStyle(.borderedProminent).disabled(!model.online || !ordered.contains(where: \.available))
-                        Button { addTo = release } label: { Label("Add tracks", systemImage: "plus").frame(maxWidth: .infinity) }.buttonStyle(.bordered).disabled(!canEdit)
-                    }
-                    Button { audioProject = release } label: {
-                        Label("Import audio from Files", systemImage: "folder.badge.plus").frame(maxWidth: .infinity, minHeight: 42)
-                    }.buttonStyle(.bordered).disabled(!canEdit || uploading)
-                    HStack {
-                        LibraryCoverPicker { item in await updateCover(item, release: release.id) }
+                        VStack(alignment: .leading, spacing: 5) {
+                            Text(release.title).font(.largeTitle.bold())
+                            Text("\(release.kind.uppercased()) · \(ordered.count) tracks · \(durationText(ordered.compactMap(\.duration).reduce(0, +)))").foregroundStyle(.secondary)
+                        }
                         Spacer()
+                        Button {
+                            if let first = ordered.first(where: { model.canPlay($0) }) { play(first, master: false, queue: ordered) }
+                        } label: {
+                            Image(systemName: "play.fill").font(.title2).frame(width: 48, height: 48)
+                                .background(libraryAccent, in: Circle()).foregroundStyle(.black)
+                        }.buttonStyle(.plain).accessibilityLabel("Play project").disabled(!ordered.contains { model.canPlay($0) })
+                    }
+                    Menu {
+                        Button("From Library", systemImage: "music.note.list") { addTo = release }
+                        Button("From Files", systemImage: "folder.badge.plus") { audioProject = release }.disabled(uploading)
+                    } label: {
+                        Label("Add tracks", systemImage: "plus").frame(maxWidth: .infinity, minHeight: 36)
+                    }.buttonStyle(.bordered).disabled(!canEdit)
+                    DisclosureGroup("Project artwork") {
+                        LibraryCoverPicker { item in await updateCover(item, release: release.id) }
                         Button("Cover from Files", systemImage: "folder") { coverRelease = release.id; fileImport = true }
                     }.font(.subheadline).buttonStyle(.borderless).disabled(!canEdit)
-                    Text("\(ordered.filter { $0.status == "mastered" }.count) matched masters").font(.subheadline).foregroundStyle(.green)
                 }.padding(.vertical, 8)
             }.listRowBackground(Color.clear).listRowSeparator(.hidden)
             if let unresolved = release.unresolved_titles, !unresolved.isEmpty {
@@ -1390,22 +1457,32 @@ struct LibraryView: View {
         Task { _ = await model.edit(api, LibraryEdit(revision: revision, action: "tracks", id: release.id, track_ids: ids)) }
     }
 
+    private func matchesFilter(_ track: LibraryTrack) -> Bool {
+        switch filter {
+        case "downloads": return model.downloads.contains(track.id)
+        case "favorites": return model.favorites.contains(track.id)
+        case "all": return track.status != "counterpart"
+        default: return track.status == filter
+        }
+    }
+
     private var filtered: [LibraryTrack] {
         tracks.filter { track in
-            (filter == "favorites" ? model.favorites.contains(track.id) : (filter == "all" ? track.status != "counterpart" : track.status == filter)) &&
+            matchesFilter(track) &&
             (query.isEmpty || [track.title, track.artist, track.name, track.relative].contains(where: { $0.localizedCaseInsensitiveContains(query) }))
         }
     }
 
     private var catalogue: some View {
         let rows = filtered
-        let playable = rows.filter(\.available)
+        let playable = rows.filter { model.canPlay($0) }
         return List {
             HStack {
                 Menu {
                     Picker("Mastering status", selection: $filter) {
                         Text("All tracks").tag("all")
                         Text("Favorites").tag("favorites")
+                        Text("Downloads").tag("downloads")
                         Text("Matched").tag("mastered")
                         Text("No match").tag("unmastered")
                         Text("Review").tag("review")
@@ -1450,22 +1527,26 @@ struct LibraryView: View {
                             .padding(7).background(.black.opacity(0.72), in: Circle()).foregroundStyle(playbackAccent)
                     }
                 }.frame(width: number == nil ? 46 : 32, height: 46).contentShape(Rectangle())
-            }.buttonStyle(.plain).disabled(!model.online || !track.available).accessibilityLabel(active && model.playing ? "Pause" : "Play")
+            }.buttonStyle(.plain).disabled(!model.canPlay(track)).accessibilityLabel(active && model.playing ? "Pause" : "Play")
             VStack(alignment: .leading, spacing: 4) {
-                Button { editTrack(track, notes: false) } label: {
+                Button {
+                    if active && model.player != nil { model.toggle() }
+                    else { play(track, master: false, queue: queue) }
+                } label: {
                     Text(track.title).font(.body.weight(.medium)).lineLimit(1).foregroundStyle(active ? playbackAccent : Color.primary)
                         .frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
-                }.buttonStyle(.plain).disabled(!canEdit).accessibilityHint("Rename track")
+                }.buttonStyle(.plain).disabled(!model.canPlay(track))
                 Button {
                     if track.isOriginal && track.status == "review" { matchTrack = track }
                     else { play(track, master: false, queue: queue) }
                 } label: {
                     HStack(spacing: 5) {
+                        if model.downloads.contains(track.id) { Image(systemName: "arrow.down.circle.fill") }
                         Circle().fill(statusColor(track.status)).frame(width: 6, height: 6)
                         Text(track.artist.isEmpty || track.status == "review" ? track.statusLabel : track.artist)
                         if let d = track.duration { Text("· " + durationText(d)).fixedSize() }
                     }.font(.subheadline).lineLimit(1).foregroundStyle(.secondary)
-                }.buttonStyle(.plain).disabled(!model.online || !track.available)
+                }.buttonStyle(.plain).disabled(!model.canPlay(track))
             }
             Button { trackActions = TrackActionTarget(track: track, queue: queue, release: release) } label: {
                 Image(systemName: "ellipsis").frame(width: 44, height: 44).contentShape(Rectangle())
@@ -1484,14 +1565,24 @@ struct LibraryView: View {
         return NavigationStack {
             List {
                 Section {
-                    Text(track.title).font(.headline)
-                    Text(track.statusLabel).foregroundStyle(statusColor(track.status))
+                    HStack(spacing: 14) {
+                        artwork(memberships(track).first).frame(width: 66, height: 66)
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(track.title).font(.headline)
+                            if !track.artist.isEmpty { Text(track.artist).font(.subheadline) }
+                            Text(track.statusLabel).font(.caption).foregroundStyle(statusColor(track.status))
+                        }
+                    }
+                    let saved = model.downloads.contains(track.id)
+                    Button(saved ? "Remove download" : "Download original", systemImage: saved ? "minus.circle" : "arrow.down.circle") {
+                        if let api { Task { await model.toggleDownload(track, api: api) } }
+                    }.disabled(model.saving.contains(track.id) || (!saved && (!model.online || !track.available)))
                 }
                 Section("Playback") {
                     Button(model.favorites.contains(track.id) ? "Remove from Favorites" : "Add to Favorites", systemImage: "heart") { model.favorite(track.id) }
                     Button("Play " + (track.isOriginal ? "original" : "audio"), systemImage: "play") {
                         afterTrackActions { play(track, master: false, queue: target.queue) }
-                    }.disabled(!model.online || !track.available)
+                    }.disabled(!model.canPlay(track))
                     if track.master_id != nil {
                         Button("Play matched master", systemImage: "waveform") { afterTrackActions { play(track, master: true, queue: target.queue) } }.disabled(!model.online)
                     }
@@ -1505,7 +1596,9 @@ struct LibraryView: View {
                     Button("Track information", systemImage: "info.circle") { afterTrackActions { detailTrack = track } }
                     Button("Saved in projects", systemImage: "bookmark") { afterTrackActions { assignTrack = track } }.disabled(!canEdit)
                     if track.isOriginal { Button("Review / correct match", systemImage: "link") { afterTrackActions { matchTrack = track } }.disabled(!canEdit) }
-                    Button("Open in Workspace", systemImage: "waveform.badge.plus") { afterTrackActions { importTrack(track) } }.disabled(!model.online || !track.available || workspace.locked || downloadInProgress)
+                }
+                Section("Studio & export") {
+                    Button("Open in Studio", systemImage: "waveform.badge.plus") { afterTrackActions { importTrack(track) } }.disabled(!model.online || !track.available || workspace.locked || downloadInProgress)
                     Button("Export audio", systemImage: "square.and.arrow.up") { afterTrackActions { exportTrack(track) } }.disabled(!model.online || !track.available || downloadInProgress)
                     if track.master_id != nil { Button("Export matched master", systemImage: "square.and.arrow.up") { afterTrackActions { exportTrack(track, master: true) } }.disabled(!model.online || downloadInProgress) }
                     if let release = target.release {
@@ -1681,9 +1774,9 @@ struct LibraryView: View {
     }
 
     private func play(_ track: LibraryTrack, master: Bool, queue: [LibraryTrack]) {
-        guard let api, model.online else { return }
+        guard let api, master ? model.online : model.canPlay(track) else { return }
         workspace.stopPlaying()
-        model.play(track, master: master, api: api, queue: queue)
+        model.play(track, master: master, api: api, queue: queue.filter { model.canPlay($0) })
     }
 
     private func memberships(_ track: LibraryTrack) -> [LibraryRelease] {
@@ -1994,7 +2087,7 @@ struct LibraryView: View {
                             }.contentShape(Rectangle()).padding(.vertical, 3)
                         }
                         .buttonStyle(.plain)
-                        .disabled(!model.online || !track.available)
+                        .disabled(!model.canPlay(track))
                         .swipeActions(edge: .trailing) {
                             Button(role: .destructive) { model.removeUpcoming(track) } label: {
                                 Label("Remove", systemImage: "minus.circle")
