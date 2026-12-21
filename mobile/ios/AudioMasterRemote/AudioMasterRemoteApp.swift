@@ -51,6 +51,7 @@ final class Workspace: ObservableObject {
     @Published var tracks: [ImportedTrack] = []
     @Published var reference: ImportedTrack?
     @Published var selected: UUID?
+    @Published var bakuage = BakuageSettings()
     @Published var backend = UserDefaults.standard.string(forKey: "defaultBackend") ?? "auto"
     @Published var provider = UserDefaults.standard.string(forKey: "defaultProvider") ?? "ollama"
     @Published var format = UserDefaults.standard.string(forKey: "defaultFormat") ?? "wav"
@@ -110,6 +111,7 @@ final class Workspace: ObservableObject {
 
     @Published var address = UserDefaults.standard.string(forKey: "remoteAddress") ?? ""
     @Published var token = PairingKey.read()
+    var beforePlayback: (() -> Void)?
     @Published var playing = false
     @Published var checking = false
     @Published var checkedAt: Date?
@@ -203,6 +205,7 @@ final class Workspace: ObservableObject {
             if player.isPlaying { player.pause(); playing = false }
             else {
                 if player.duration - player.currentTime < 0.01 { player.currentTime = 0 }
+                beforePlayback?()
                 playing = player.play()
             }
         } else { playOriginal(track) }
@@ -321,6 +324,7 @@ final class Workspace: ObservableObject {
         d.set(target, forKey: "defaultTarget")
     }
     func resetDefaults() {
+        bakuage = BakuageSettings()
         backend = "auto"; provider = "ollama"; format = "wav"; depth = 24; target = -14
         maxOffset = 1.5; albumMode = true; saveDefaults()
     }
@@ -461,10 +465,11 @@ final class Workspace: ObservableObject {
         status = nil
         let snapshot = renderPreview ? chosen.map { [$0] } ?? [] : tracks
         let ref = analyze ? nil : reference
-        let spec = JobSpec(tracks: renderPreview ? ["preview.wav"] : snapshot.map(\.name), reference: ref?.name,
-                           mode: analyze ? "analyze" : (!renderPreview && albumMode && snapshot.count > 1 ? "album" : "batch"),
-                           backend: analyze ? "native" : backend, provider: provider, format: renderPreview ? "wav" : format,
-                           bit_depth: renderPreview ? 32 : depth, target_lufs: target, max_relative_offset_lu: maxOffset, offsets: renderPreview ? [0] : snapshot.map(\.offset))
+        let custom = !analyze && backend == "bakuage" ? bakuage : nil
+        let spec = JobSpec(bakuage: custom, tracks: renderPreview ? ["preview.wav"] : snapshot.map(\.name), reference: ref?.name,
+                           mode: analyze ? "analyze" : (custom == nil && !renderPreview && albumMode && snapshot.count > 1 ? "album" : "batch"),
+                           backend: analyze ? "native" : backend, provider: provider, format: custom?.output_format ?? (renderPreview ? "wav" : format),
+                           bit_depth: custom?.bit_depth ?? (renderPreview ? 32 : depth), target_lufs: target, max_relative_offset_lu: maxOffset, offsets: renderPreview ? [0] : snapshot.map(\.offset))
         work = Task {
             defer {
                 busy = false
@@ -643,6 +648,7 @@ final class Workspace: ObservableObject {
             if player.isPlaying { player.pause(); playing = false }
             else {
                 if player.duration - player.currentTime < 0.01 { player.currentTime = 0 }
+                beforePlayback?()
                 playing = player.play()
             }
         } else { play(url) }
@@ -657,6 +663,7 @@ final class Workspace: ObservableObject {
             player?.volume = volume
             if let player { player.currentTime = min(max(0, position), player.duration) }
             player?.prepareToPlay()
+            beforePlayback?()
             playing = player?.play() ?? false
         } catch { self.error = error.localizedDescription }
     }
@@ -706,6 +713,7 @@ final class Workspace: ObservableObject {
             player?.pause()
             next.currentTime = position >= next.duration ? 0 : min(max(0, position), next.duration)
             player = next
+            beforePlayback?()
             playing = next.play()
             return true
         } catch {
@@ -815,7 +823,9 @@ struct WorkspaceView: View {
     @State private var exportSheet: ExportSheet?
     @State private var sharing = false
     @State private var activeSheet: WorkspaceSheet?
-    @State private var tab = 0
+    @StateObject private var library = LibraryModel()
+    @State private var expandLibrary = false
+    @State private var tab = 3
     @State private var clearJob = false
     @State private var stage: StudioStage = .analyze
     @State private var showIntroduction = false
@@ -826,20 +836,36 @@ struct WorkspaceView: View {
 
     var body: some View {
         TabView(selection: $tab) {
-            workspaceScreen
-                .tabItem { Label("Workspace", systemImage: "waveform") }.tag(0)
-            masterScreen
-                .tabItem { Label("Master", systemImage: "slider.horizontal.3") }.tag(1)
-            NavigationStack { DeviceSetupView(model: model, health: $healthTab) }
-            .tabItem { Label("Mac", systemImage: "desktopcomputer") }.tag(2)
-            LibraryView(workspace: model, active: tab == 3) { url in
+            LibraryView(workspace: model, model: library, expandedPlayer: $expandLibrary, active: tab == 3) { url in
                 model.importFiles([url], asReference: false, cleanupDownloaded: true)
                 stage = .analyze
                 tab = 0
             }.tabItem { Label("Library", systemImage: "rectangle.stack") }.tag(3)
+            workspaceScreen
+                .tabItem { Label("Studio", systemImage: "waveform") }.tag(0)
+            masterScreen
+                .tabItem { Label("Master", systemImage: "slider.horizontal.3") }.tag(1)
+            NavigationStack { DeviceSetupView(model: model, health: $healthTab)
+                .toolbar { Button("Settings", systemImage: "gearshape") { activeSheet = .settings } }
+            }.tabItem { Label("Mac", systemImage: "desktopcomputer") }.tag(2)
         }
-        .preferredColorScheme(tab == 1 ? nil : .dark)
-        .onChange(of: tab) { _, selected in if selected == 3 { model.stopPlaying() } }
+        .preferredColorScheme(.dark)
+        .tabViewBottomAccessory {
+            if tab != 3, let track = library.current {
+                LibraryDock(model: library, track: track) {
+                    tab = 3
+                    DispatchQueue.main.async { expandLibrary = true }
+                }
+            }
+        }
+        .onAppear {
+            library.beforePlayback = { [weak model] in model?.stopPlaying() }
+            model.beforePlayback = { [weak library] in library?.yieldPlayback() }
+        }
+        .onChange(of: model.token) { _, token in library.connect(token) }
+        .onChange(of: model.address) { _, _ in library.stop() }
+        .onReceive(NotificationCenter.default.publisher(for: AVAudioSession.interruptionNotification)) { library.handleInterruption($0) }
+        .onReceive(NotificationCenter.default.publisher(for: AVAudioSession.routeChangeNotification)) { library.handleRouteChange($0) }
         .onChange(of: model.completedMasterJob) { _, id in
             stage = stage.afterMasterCompletion(id != nil)
             if id != nil && tab != 3 { tab = 0 } // Do not interrupt Library playback for a completed job.
@@ -1275,12 +1301,16 @@ struct WorkspaceView: View {
         VStack(alignment: .leading, spacing: 18) {
             Text("Mastering").font(.title.bold())
             VStack(alignment: .leading, spacing: 18) {
-                loudnessControls
-                albumControls
                 backendControls
-                deliveryControls
-                advancedGuidance
-                trackGuidance
+                if model.backend == "bakuage" {
+                    BakuageControls(value: $model.bakuage).disabled(model.settingsLocked)
+                } else {
+                    loudnessControls
+                    albumControls
+                    deliveryControls
+                    advancedGuidance
+                    trackGuidance
+                }
             }
             if model.status?.terminal == true { Text("Save and clear the Mac job before starting another. Settings remain editable.").font(.subheadline).foregroundStyle(.secondary) }
             Button { model.start(analyze: false) } label: {
@@ -1356,8 +1386,12 @@ struct WorkspaceView: View {
                 help("Backend", "Native uses the Mac's deterministic mastering engine. Matchering compares your recording to a reference for tonal and dynamic matching. AI advisory proposes settings for native DSP; Local ML runs the compatibility model. Auto tries Matchering when a reference is provided and can fall back to Native.", recommendation: "Matchering with a suitable reference; Native for independent mastering.", apply: { model.backend = model.reference != nil ? "matchering" : "native" })
             }
             Picker("Backend", selection: $model.backend) {
-                Text("Auto").tag("auto"); Text("Native").tag("native"); Text("Matchering").tag("matchering"); Text("AI advisor").tag("ai"); Text("Local ML").tag("local-ml")
+                Text("Auto").tag("auto"); Text("Native").tag("native"); Text("Matchering").tag("matchering"); Text("Bakuage Custom").tag("bakuage"); Text("AI advisor").tag("ai"); Text("Local ML").tag("local-ml")
             }.pickerStyle(.menu).disabled(model.settingsLocked)
+            if model.backend == "bakuage" {
+                Label("For previews and masters, your Mac uploads the source audio and any selected reference to Bakuage. Each track is rendered separately. Credentials stay on your Mac.", systemImage: "icloud.and.arrow.up")
+                    .font(.subheadline).foregroundStyle(.orange)
+            }
             if model.backend == "ai" {
                 HStack {
                     Text("AI provider")
@@ -2241,7 +2275,7 @@ private struct SettingsScreen: View {
                     ScrollView {
                         VStack(alignment: .leading, spacing: 16) {
                             Text("Private by design").font(.title.bold())
-                            Text("AudioMaster Remote does not collect analytics or transmit diagnostics automatically. Audio is sent to the paired Mac for processing. External AI providers operate under their own policies when selected.")
+                            Text("AudioMaster Remote does not collect analytics or transmit diagnostics automatically. Bakuage sends source and reference audio from the Mac to its cloud service. Audio is sent to the paired Mac for processing. External AI providers operate under their own policies when selected.")
                             Text("Your pairing credential is stored in the iPhone’s Keychain. Share diagnostics only when you choose; exports remain on your device.")
                             Text("Trusted LAN HTTP is not encrypted; use HTTPS or a private VPN for remote connections.")
                         }.padding()
@@ -2332,5 +2366,95 @@ private struct IntroductionView: View {
             }.buttonStyle(.borderedProminent).tint(cyan).foregroundStyle(.black)
             if page > 0 { Button("Back") { withAnimation { page -= 1 } }.font(.subheadline) }
         }.padding(24).background(StudioGrid())
+    }
+}
+
+private struct BakuageControls: View {
+    @Binding var value: BakuageSettings
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 18) {
+            Label("Custom Mastering", systemImage: "slider.horizontal.3").font(.title2.bold())
+            levels
+            Divider()
+            processing
+            Divider()
+            delivery
+        }.padding(16).background(.thinMaterial, in: RoundedRectangle(cornerRadius: 22))
+    }
+
+    private var levels: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Picker("Loudness mode", selection: $value.target_loudness_mode) {
+                Text("Loudness").tag("loudness")
+                Text("YouTube loudness").tag("youtube_loudness")
+                Text("RMS").tag("rms")
+                Text("Peak").tag("peak")
+            }
+            numeric("Target", $value.target_loudness, value.target_loudness_mode == "loudness" ? "LUFS" : "dB")
+            Picker("Ceiling mode", selection: $value.ceiling_mode) {
+                Text("Peak").tag("peak")
+                Text("True peak").tag("true_peak")
+                Text("Low-pass true peak").tag("lowpass_true_peak")
+            }
+            numeric("Ceiling", $value.ceiling, "dB")
+            Picker("Oversampling", selection: $value.oversample) {
+                Text("1×").tag(1)
+                Text("2×").tag(2)
+            }
+        }.pickerStyle(.menu)
+    }
+
+    private func numeric(_ title: String, _ binding: Binding<Double>, _ unit: String) -> some View {
+        HStack {
+            Text(title)
+            Spacer()
+            TextField(title, value: binding, format: .number.grouping(.never))
+                .multilineTextAlignment(.trailing).keyboardType(.numbersAndPunctuation)
+                .textFieldStyle(.roundedBorder).frame(width: 105)
+            Text(unit).foregroundStyle(.secondary)
+        }
+    }
+
+    private var processing: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Toggle("Automatic mastering", isOn: $value.mastering)
+            Text("Matching level · \(Int((value.mastering_matching_level * 100).rounded()))%")
+            Slider(value: $value.mastering_matching_level, in: 0...1, step: 0.01)
+                .disabled(!value.mastering)
+            if !value.mastering {
+                Text("Bakuage ignores reference matching when automatic mastering is off. Remove the reference above to avoid uploading it.").font(.caption)
+            }
+            Picker("Algorithm", selection: $value.mastering_algorithm) {
+                Text("V1").tag("v1")
+                Text("V2").tag("v2")
+            }.pickerStyle(.segmented)
+            Picker("Preset", selection: $value.preset) {
+                ForEach(["general", "pop", "jazz", "classical"], id: \.self) { Text($0.capitalized).tag($0) }
+            }
+            numeric("Low cut", $value.low_cut_freq, "Hz")
+            numeric("High cut", $value.high_cut_freq, "Hz")
+            Toggle("Preserve Bass", isOn: $value.bass_preservation)
+            Toggle("Noise reduction", isOn: $value.noise_reduction)
+        }
+    }
+
+    private var delivery: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Bakuage delivery").font(.headline)
+            Picker("Format", selection: $value.output_format) {
+                ForEach(["wav", "mp3", "aac"], id: \.self) { Text($0.uppercased()).tag($0) }
+            }.pickerStyle(.segmented)
+            Picker("Bit depth", selection: $value.bit_depth) {
+                ForEach([16, 24, 32], id: \.self) { Text("\($0)-bit").tag($0) }
+            }
+            Picker("Sample rate", selection: $value.sample_rate) {
+                Text("Preserve").tag(0)
+                ForEach([44100, 48000, 88200, 96000], id: \.self) { Text("\($0) Hz").tag($0) }
+            }
+            if value.output_format != "wav" {
+                Text("AAC and MP3 are compressed formats without a fixed PCM bit depth.").font(.caption)
+            }
+        }
     }
 }

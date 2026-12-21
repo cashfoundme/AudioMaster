@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Single-owner, authenticated AudioMaster HTTP bridge. No third-party Python modules."""
 import argparse
+import bakuage
 import hmac
 import json
 import math
@@ -31,7 +32,7 @@ MAX_JOBS = 8
 MAX_JSON = 64 * 1024
 FORMATS = {"wav": "wav", "aiff": "aiff", "flac": "flac", "mp3": "mp3", "aac": "m4a"}
 INPUTS = {"wav", "aiff", "aif", "flac", "mp3", "aac", "m4a", "ogg", "wma"}
-BACKENDS = {"auto", "native", "matchering", "ai", "local-ml"}
+BACKENDS = {"bakuage", "auto", "native", "matchering", "ai", "local-ml"}
 PROVIDERS = {"ollama", "lmstudio", "keyhanstudio", "openai", "anthropic"}
 PROJECT = Path(__file__).resolve().parents[2]
 
@@ -80,10 +81,20 @@ def validate(data):
     depth = data.get("bit_depth", 24)
     if type(depth) is not int or depth not in (16, 24, 32):
         raise APIError(400, "Invalid bit depth")
+    custom = None
+    if backend == "bakuage":
+        if mode != "batch":
+            raise APIError(400, "Bakuage requires batch mode")
+        try:
+            custom = bakuage.validate(data.get("bakuage"))
+        except ValueError as exc:
+            raise APIError(400, str(exc)) from None
+        if custom["output_format"] != fmt or custom["bit_depth"] != depth:
+            raise APIError(400, "Inconsistent Bakuage output settings")
     offsets = data.get("offsets", [0] * len(tracks))
     if not isinstance(offsets, list) or len(offsets) != len(tracks):
         raise APIError(400, "One offset required per track")
-    return dict(tracks=tracks, reference=reference, mode=mode, backend=backend, format=fmt,
+    return dict(bakuage=custom, tracks=tracks, reference=reference, mode=mode, backend=backend, format=fmt,
                 provider=provider, bit_depth=depth, target_lufs=number(data.get("target_lufs", -14), -24, -5),
                 max_relative_offset_lu=number(data.get("max_relative_offset_lu", 1.5), 0, 3),
                 offsets=[number(v, -3, 3) for v in offsets])
@@ -197,6 +208,7 @@ class Bridge:
         self.lock = threading.RLock()
         self.worker = threading.Lock()
         self.env = dict(os.environ, MASTERING_PROJECT_DIR=str(PROJECT), RUST_LOG="off", NO_COLOR="1")
+        self.env.pop("BAKUAGE_TOKEN", None)
         self.album_json = None
         self.album_progress = False
         self.catalogue = None
@@ -364,6 +376,7 @@ class Bridge:
             with job.lock:
                 job.report = report
         else:
+            service = bakuage.Client(job.cancel, MAX_FILE) if s["backend"] == "bakuage" else None
             for i, path in enumerate(paths):
                 with job.lock:
                     job.message = f"{'Analyzing' if s['mode'] == 'analyze' else 'Mastering'} track {i+1} of {len(paths)}"
@@ -371,6 +384,18 @@ class Bridge:
                 if s["mode"] == "analyze":
                     pre = json.loads(self.run_cli(job, ["analyze", path, "--json"]))
                     results.append(self.result(job, i, pre, None, [], files, None, None))
+                elif service:
+                    def progress(message):
+                        with job.lock:
+                            job.message = f"{message} · {i+1} of {len(paths)}"
+                    pre = json.loads(self.run_cli(job, ["analyze", path, "--json"]))
+                    out = job.root / "out" / f"{path.stem}_mastered.{s['format']}"
+                    custom = s["bakuage"]
+                    service.render(path, job.inputs[-1] if s["reference"] else None, custom, out, progress)
+                    progress("Analyzing returned master")
+                    post = json.loads(self.run_cli(job, ["analyze", out, "--json"]))
+                    target = custom["target_loudness"] if custom["target_loudness_mode"] == "loudness" else None
+                    results.append(self.result(job, i, pre, post, [], files, out, target))
                 else:
                     out = job.root / "out" / f"{path.stem}_mastered.{FORMATS[s['format']]}"
                     data = json.loads(self.run_cli(job, ["master", path, "--output", out, "--json", *self.options(job)]))

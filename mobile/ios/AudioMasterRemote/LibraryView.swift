@@ -91,7 +91,7 @@ private let librarySurface = Color(white: 0.115)
 private let libraryBackground = Color(white: 0.055)
 
 @MainActor
-private final class LibraryPlaybackProgress: ObservableObject {
+final class LibraryPlaybackProgress: ObservableObject {
     @Published var position = 0.0
 }
 
@@ -103,7 +103,34 @@ private struct TrackActionTarget: Identifiable {
 }
 
 @MainActor
-private final class LibraryModel: NSObject, ObservableObject, AVAudioPlayerDelegate {
+final class LibraryModel: NSObject, ObservableObject, AVAudioPlayerDelegate {
+    var beforePlayback: (() -> Void)?
+    private var deferredStart = false
+    @Published private(set) var recent: [String] = []
+    @Published private(set) var favorites: [String] = []
+    @Published private(set) var pins: [String] = []
+
+    func favorite(_ id: String) {
+        favorites = favorites.contains(id) ? favorites.filter { $0 != id } : [id] + favorites
+        UserDefaults.standard.set(favorites, forKey: key + ".favorites")
+    }
+
+    func pin(_ id: String) {
+        pins = pins.contains(id) ? pins.filter { $0 != id } : [id] + pins
+        UserDefaults.standard.set(pins, forKey: key + ".pins")
+    }
+
+    func yieldPlayback() {
+        guard current != nil else { return }
+        deferredStart = loading
+        pauseForSystem()
+        removeRemoteCommands()
+    }
+
+    func advance() {
+        if let api = playbackAPI { step(1, api: api) }
+    }
+
     @Published var snapshot: LibrarySnapshot?
     @Published var online = false
     @Published var editing = false
@@ -272,6 +299,9 @@ private final class LibraryModel: NSObject, ObservableObject, AVAudioPlayerDeleg
         editing = false
         autoMatching = false
         key = next
+        recent = UserDefaults.standard.stringArray(forKey: key + ".recent") ?? []
+        favorites = UserDefaults.standard.stringArray(forKey: key + ".favorites") ?? []
+        pins = UserDefaults.standard.stringArray(forKey: key + ".pins") ?? []
         snapshot = cacheURL.flatMap { try? Data(contentsOf: $0) }.flatMap { try? JSONDecoder().decode(LibrarySnapshot.self, from: $0) }
     }
 
@@ -356,6 +386,7 @@ private final class LibraryModel: NSObject, ObservableObject, AVAudioPlayerDeleg
     }
 
     func play(_ track: LibraryTrack, master: Bool, api: RemoteAPI, queue tracks: [LibraryTrack]? = nil, resume: Double = 0) {
+        deferredStart = false
         if let tracks { queue = tracks; shuffleOn = false; originalOrder = [] }
         // Maintain an actual queue even when starting a single song or changing versions.
         if !queue.contains(where: { $0.id == track.id }) { queue = [track]; shuffleOn = false; originalOrder = [] }
@@ -424,9 +455,12 @@ private final class LibraryModel: NSObject, ObservableObject, AVAudioPlayerDeleg
         length = next.duration
         next.currentTime = min(max(0, resume), max(0, next.duration - 0.1))
         position = next.currentTime
+        loading = false
+        if deferredStart { return }
+        beforePlayback?()
         guard next.play() else { throw RemoteError(message: "iOS could not start audio playback.") }
         playing = true
-        loading = false
+        rememberCurrent()
         installRemoteCommands()
         refreshRemoteCommands()
         publishNowPlaying()
@@ -561,6 +595,12 @@ private final class LibraryModel: NSObject, ObservableObject, AVAudioPlayerDeleg
         }
     }
 
+    private func rememberCurrent() {
+        guard let id = current?.id else { return }
+        recent = Array(([id] + recent.filter { $0 != id }).prefix(12))
+        UserDefaults.standard.set(recent, forKey: key + ".recent")
+    }
+
     func toggle() {
         guard let player, !scrubbing else { return }
         if player.isPlaying { pauseForSystem() }
@@ -576,8 +616,9 @@ private final class LibraryModel: NSObject, ObservableObject, AVAudioPlayerDeleg
                 player.currentTime = 0
             }
             position = player.currentTime
+            beforePlayback?()
             playing = player.play()
-            if playing { prefetchNext() }
+            if playing { installRemoteCommands(); rememberCurrent(); prefetchNext() }
         } catch { self.error = error.localizedDescription; playing = false }
         refreshRemoteCommands()
         publishNowPlaying()
@@ -705,7 +746,7 @@ private final class LibraryModel: NSObject, ObservableObject, AVAudioPlayerDeleg
     }
 
     // The shared iOS media session exposes the actual player to the OS.
-    // Only the Library owns these targets, and stops/cleans them on tab exit.
+    // Only the Library owns these targets, and releases them on Studio takeover.
     private func installRemoteCommands() {
         guard commandTargets.isEmpty else { return }
         let center = MPRemoteCommandCenter.shared()
@@ -803,9 +844,13 @@ private final class LibraryModel: NSObject, ObservableObject, AVAudioPlayerDeleg
 
 struct LibraryView: View {
     @ObservedObject var workspace: Workspace
+    @ObservedObject var model: LibraryModel
+    @Binding var expandedPlayer: Bool
     let active: Bool
     let sendToWorkspace: (URL) -> Void
-    @StateObject private var model = LibraryModel()
+    @AppStorage("libraryList") private var listLayout = false
+    @AppStorage("librarySort") private var sort = "project"
+    @State private var search = ""
     @Environment(\.scenePhase) private var scenePhase
     @State private var path: [String] = []
     @State private var query = ""
@@ -817,7 +862,6 @@ struct LibraryView: View {
     @State private var matchTrack: LibraryTrack?
     @State private var trackActions: TrackActionTarget?
     @State private var pendingTrackAction: (() -> Void)?
-    @State private var expandedPlayer = false
     @Namespace private var playerTransition
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var downloadInProgress = false
@@ -840,7 +884,7 @@ struct LibraryView: View {
     @State private var shareAudio: URL?
     @State private var showQueue = false
     @State private var queueHeight: PresentationDetent = .fraction(0.64)
-    @State private var showWaveform = false
+    @AppStorage("libraryWaveform") private var showWaveform = true
     @State private var queueEditing: EditMode = .inactive
     @State private var matchSearch = ""
     @State private var edgeStartCount: Int?
@@ -899,25 +943,10 @@ struct LibraryView: View {
                 try? await Task.sleep(for: .seconds(waiting ? 3 : 30))
             }
         }
-        .onChange(of: active) { _, isActive in
-            if !isActive { model.stop(); importTask?.cancel() }
-        }
-        .onChange(of: workspace.token) { _, token in
-            model.connect(token)
-            path = []
-        }
-        .onChange(of: workspace.address) { _, _ in
-            if active { model.stop() }
-        }
+        .onChange(of: workspace.token) { _, _ in path = [] }
         .onReceive(clock) { _ in if active, scenePhase == .active { model.tick() } }
         .onChange(of: scenePhase) { _, phase in
-            if active, phase != .active { model.endScrub() }
-        }
-        .onReceive(NotificationCenter.default.publisher(for: AVAudioSession.interruptionNotification)) { notification in
-            if active { model.handleInterruption(notification) }
-        }
-        .onReceive(NotificationCenter.default.publisher(for: AVAudioSession.routeChangeNotification)) { notification in
-            if active { model.handleRouteChange(notification) }
+            if phase != .active { model.endScrub() }
         }
         .sheet(isPresented: $expandedPlayer) {
             if reduceMotion { fullPlayer.presentationDragIndicator(.visible) }
@@ -1029,32 +1058,89 @@ struct LibraryView: View {
                 }
             } catch { model.error = error.localizedDescription }
         }
+    private var homeCollections: [LibraryRelease] {
+        let items = releases.filter { search.isEmpty ? $0.parent == nil || model.pins.contains($0.id) : $0.title.localizedCaseInsensitiveContains(search) }
+        return items.sorted { a, b in
+            let pinned = model.pins.contains(a.id)
+            if pinned != model.pins.contains(b.id) { return pinned }
+            if sort == "title" { return a.title.localizedStandardCompare(b.title) == .orderedAscending }
+            if sort == "count" { return a.track_ids.count > b.track_ids.count }
+            return false
+        }
+    }
+
+    private var libraryShortcuts: some View {
+        HStack {
+            Button("All tracks", systemImage: "music.note.list") { filter = "all"; query = ""; path.append("tracks") }
+            Button("Favorites", systemImage: "heart.fill") { filter = "favorites"; query = ""; path.append("tracks") }
+        }.buttonStyle(.bordered).tint(libraryAccent)
+    }
+
+    @ViewBuilder private var recentShelf: some View {
+        let recent = model.recent.compactMap { id in tracks.first { $0.id == id } }
+        if !recent.isEmpty {
+            Text("Recently played").font(.headline)
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 14) {
+                    ForEach(recent) { track in
+                        Button { play(track, master: false, queue: recent) } label: {
+                            VStack(alignment: .leading) {
+                                artwork(memberships(track).first).frame(width: 94, height: 94)
+                                Text(track.title).lineLimit(1).font(.caption.bold())
+                            }.frame(width: 94)
+                        }.buttonStyle(.plain).disabled(!model.online || !track.available)
+                    }
+                }
+            }
+        }
+    }
+
+    private var searchResults: some View {
+        let rows = tracks.filter { $0.status != "counterpart" && ($0.title.localizedCaseInsensitiveContains(search) || $0.artist.localizedCaseInsensitiveContains(search)) }
+        return LazyVStack(spacing: 14) {
+            ForEach(rows) { track in trackRow(track, number: nil, queue: rows) }
+        }
+    }
+
     private var overview: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 20) {
-                syncStatus
                 if model.snapshot?.enabled == true {
-
-                    Button { filter = "all"; query = ""; path.append("tracks") } label: {
-                        HStack {
-                            Label("All tracks", systemImage: "music.note.list").font(.headline)
-                            Spacer()
-                            Text("\(tracks.filter { $0.status != "counterpart" }.count)").foregroundStyle(.secondary)
-                            Image(systemName: "chevron.right").font(.caption)
-                        }.padding(16).background(librarySurface, in: RoundedRectangle(cornerRadius: 18))
-                    }.buttonStyle(.plain)
+                    if !model.online || model.snapshot?.scanning == true { syncStatus }
+                    HStack {
+                        Image(systemName: "magnifyingglass")
+                        TextField("Songs, artists, projects", text: $search)
+                        if !search.isEmpty {
+                            Button("Clear", systemImage: "xmark.circle.fill") { search = "" }.labelStyle(.iconOnly)
+                        }
+                    }.padding(12).background(librarySurface, in: Capsule())
+                    if search.isEmpty {
+                        libraryShortcuts
+                        recentShelf
+                    } else {
+                        searchResults
+                    }
                     HStack {
                         Text("Projects").font(.title2.bold())
                         Spacer()
+                        Button("Layout", systemImage: listLayout ? "square.grid.2x2" : "list.bullet") { listLayout.toggle() }
+                            .labelStyle(.iconOnly)
+                        Menu {
+                            Picker("Order", selection: $sort) {
+                                Text("Library order").tag("project")
+                                Text("Title").tag("title")
+                                Text("Track count").tag("count")
+                            }
+                        } label: { Image(systemName: "arrow.up.arrow.down") }.accessibilityLabel("Sort")
                         createMenu(in: nil)
                     }
-                    collectionGrid(releases.filter { !$0.folder })
-                    if releases.contains(where: { $0.folder && $0.parent == nil }) {
-                        Text("Folders").font(.headline)
-                        collectionGrid(releases.filter { $0.folder && $0.parent == nil })
+                    collectionGrid(homeCollections)
+                    DisclosureGroup("Library management") {
+                        syncStatus
+                        autoMatchControls
+                        summary
+                        Button("Import release tracklists", systemImage: "list.bullet.rectangle") { coverRelease = nil; fileImport = true }.disabled(!canEdit)
                     }
-                    DisclosureGroup("Mastering status") { autoMatchControls; summary }
-                    Button("Import release tracklists", systemImage: "list.bullet.rectangle") { coverRelease = nil; fileImport = true }.disabled(!canEdit)
                 } else {
                     ContentUnavailableView("Set up your music library", systemImage: "rectangle.stack",
                         description: Text("On your Mac, open Configure-Library.command, select your original and mastered folders, then restart AudioMaster."))
@@ -1155,16 +1241,32 @@ struct LibraryView: View {
     }
 
     private func collectionGrid(_ items: [LibraryRelease]) -> some View {
-        LazyVGrid(columns: [GridItem(.adaptive(minimum: 138), spacing: 14)], alignment: .leading, spacing: 20) {
+        LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 14), count: listLayout ? 1 : 2), spacing: 18) {
             ForEach(items) { release in
-                NavigationLink(value: release.id) {
-                    VStack(alignment: .leading, spacing: 8) {
-                        artwork(release)
-                        Text(release.title).font(.headline).lineLimit(2)
-                        Text(release.folder ? "\(releases.filter { $0.parent == release.id }.count) collections" : "\(release.kind.uppercased()) · \(release.track_ids.count) tracks")
-                            .font(.caption).foregroundStyle(.secondary)
-                    }.frame(maxWidth: .infinity, alignment: .leading)
-                }.buttonStyle(.plain)
+                let rows = release.track_ids.compactMap { id in tracks.first { $0.id == id && $0.available } }
+                let layout = listLayout ? AnyLayout(HStackLayout(spacing: 12)) : AnyLayout(VStackLayout(alignment: .leading, spacing: 8))
+                layout {
+                    ZStack(alignment: .bottomTrailing) {
+                        NavigationLink(value: release.id) { artwork(release) }.buttonStyle(.plain)
+                        if let first = rows.first, !release.folder {
+                            Button { play(first, master: false, queue: rows) } label: {
+                                Image(systemName: "play.fill").frame(width: 38, height: 38)
+                                    .background(.black.opacity(0.65), in: Circle())
+                            }.buttonStyle(.plain).padding(6).disabled(!model.online)
+                                .accessibilityLabel("Play " + release.title)
+                        }
+                    }.frame(width: listLayout ? 66 : nil)
+                    NavigationLink(value: release.id) {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(release.title).font(.headline).lineLimit(1)
+                            Text(release.folder ? "\(releases.filter { $0.parent == release.id }.count) collections" : "\(release.kind.uppercased()) · \(release.track_ids.count) tracks")
+                                .font(.caption).foregroundStyle(.secondary)
+                        }.frame(maxWidth: .infinity, alignment: .leading)
+                    }.buttonStyle(.plain)
+                }.contextMenu {
+                    Button(model.pins.contains(release.id) ? "Unpin" : "Pin to Library", systemImage: "pin") { model.pin(release.id) }
+                    renameButton(release)
+                }
             }
         }
     }
@@ -1290,7 +1392,7 @@ struct LibraryView: View {
 
     private var filtered: [LibraryTrack] {
         tracks.filter { track in
-            (filter == "all" ? track.status != "counterpart" : track.status == filter) &&
+            (filter == "favorites" ? model.favorites.contains(track.id) : (filter == "all" ? track.status != "counterpart" : track.status == filter)) &&
             (query.isEmpty || [track.title, track.artist, track.name, track.relative].contains(where: { $0.localizedCaseInsensitiveContains(query) }))
         }
     }
@@ -1303,6 +1405,7 @@ struct LibraryView: View {
                 Menu {
                     Picker("Mastering status", selection: $filter) {
                         Text("All tracks").tag("all")
+                        Text("Favorites").tag("favorites")
                         Text("Matched").tag("mastered")
                         Text("No match").tag("unmastered")
                         Text("Review").tag("review")
@@ -1385,6 +1488,7 @@ struct LibraryView: View {
                     Text(track.statusLabel).foregroundStyle(statusColor(track.status))
                 }
                 Section("Playback") {
+                    Button(model.favorites.contains(track.id) ? "Remove from Favorites" : "Add to Favorites", systemImage: "heart") { model.favorite(track.id) }
                     Button("Play " + (track.isOriginal ? "original" : "audio"), systemImage: "play") {
                         afterTrackActions { play(track, master: false, queue: target.queue) }
                     }.disabled(!model.online || !track.available)
@@ -1760,7 +1864,24 @@ struct LibraryView: View {
                         }.frame(maxWidth: .infinity, alignment: .leading)
                         if let track = model.current { projectButton(track) { playerProjects = track } }
                     }
-                    LibraryPlaybackTimeline(model: model, progress: model.progress, showWaveform: showWaveform).tint(.white)
+                    HStack {
+                    if let track = model.current {
+                        Button("Favorite", systemImage: model.favorites.contains(track.id) ? "heart.fill" : "heart") { model.favorite(track.id) }
+                            .labelStyle(.iconOnly)
+                        Spacer()
+                        if track.master_id != nil {
+                            Picker("Version", selection: Binding(get: { model.currentMaster }, set: { master in
+                                if let api { model.play(track, master: master, api: api, resume: model.position) }
+                            })) {
+                                Text("Original").tag(false)
+                                Text("Mastered").tag(true)
+                            }.pickerStyle(.segmented).disabled(!model.online || model.loading)
+                        }
+                    }
+                    Spacer()
+                    Button("Waveform", systemImage: "waveform") { showWaveform.toggle() }.labelStyle(.iconOnly)
+                }
+                LibraryPlaybackTimeline(model: model, progress: model.progress, showWaveform: showWaveform).tint(.white)
                     transport
                     HStack {
                         Button { lyricTrack = model.current } label: {
@@ -2477,5 +2598,35 @@ private struct DeliverySheet: View, Identifiable {
                     if case .failure(let error) = result { failure = error.localizedDescription }
                 }
         }
+    }
+}
+
+struct LibraryDock: View {
+    @ObservedObject var model: LibraryModel
+    let track: LibraryTrack
+    let expand: () -> Void
+
+    var body: some View {
+        HStack {
+            Button(action: expand) {
+                HStack {
+                    if let image = model.embeddedArtwork {
+                        Image(uiImage: image).resizable().scaledToFill().frame(width: 38, height: 38).clipShape(RoundedRectangle(cornerRadius: 8))
+                    } else { Image(systemName: "waveform").foregroundStyle(playbackAccent) }
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(track.title).font(.subheadline.bold()).lineLimit(1)
+                        Text(model.currentMaster ? "Mastered" : track.artist).font(.caption).lineLimit(1)
+                        MiniLibraryProgress(progress: model.progress, length: model.length)
+                    }
+                }.contentShape(Rectangle())
+            }
+            if model.loading { ProgressView() }
+            else {
+                Button(model.playing ? "Pause" : "Play", systemImage: model.playing ? "pause.fill" : "play.fill") { model.toggle() }
+                    .labelStyle(.iconOnly).frame(width: 42, height: 44)
+            }
+            Button("Next", systemImage: "forward.fill") { model.advance() }.labelStyle(.iconOnly).disabled(!model.canAdvance)
+        }.padding(.horizontal, 16).buttonStyle(.plain)
+            .onReceive(Timer.publish(every: 0.25, on: .main, in: .common).autoconnect()) { _ in model.tick() }
     }
 }

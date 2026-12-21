@@ -79,7 +79,27 @@ struct JobStatus: Decodable {
     let report: AlbumReport?
     var terminal: Bool { ["complete", "failed", "cancelled"].contains(state) }
 }
+struct BakuageSettings: Encodable {
+    var target_loudness_mode = "loudness"
+    var target_loudness = -9.0
+    var ceiling_mode = "lowpass_true_peak"
+    var ceiling = -0.5
+    var oversample = 1
+    var mastering = true
+    var mastering_matching_level = 0.5
+    var mastering_algorithm = "v2"
+    var preset = "general"
+    var low_cut_freq = 20.0
+    var high_cut_freq = 20000.0
+    var bass_preservation = true
+    var noise_reduction = false
+    var output_format = "wav"
+    var bit_depth = 16
+    var sample_rate = 44100
+}
+
 struct JobSpec: Encodable {
+    let bakuage: BakuageSettings?
     let tracks: [String]
     let reference: String?
     let mode: String
