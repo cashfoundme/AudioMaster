@@ -44,6 +44,15 @@ python3 -I -B "$runtime/server/desktop.py" <<EOF
 EOF
 mastering analyze "$tmp/studio.wav" --json
 python3 -I -B "$runtime/server/desktop.py" --serve </dev/null
+# Exercise the packaged bridge with the same real renders the iOS client requests.
+# Run outside the checkout so a missing bundled resource cannot pass via a source fallback.
+cp mobile/server/smoke.py "$tmp/smoke.py"
+(
+  cd "$tmp"
+  export MASTERING_PROJECT_DIR="$app/Contents/Resources"
+  export PYTHONPATH="$runtime/server"
+  "$runtime/python/bin/python3" -B "$tmp/smoke.py" --cli "$runtime/bin/mastering" --matchering
+)
 ln -s /Applications "$image/Applications"
 dmg="AudioMaster-Studio-$arch.dmg"
 hdiutil create -volname "AudioMaster Studio" -srcfolder "$image" -format UDZO -ov "$dmg"
