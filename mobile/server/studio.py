@@ -1,6 +1,7 @@
 """Local vocal and bass enhancement with Torchaudio Hybrid Demucs."""
 import math
 import os
+import shutil
 from pathlib import Path
 import subprocess
 import tempfile
@@ -81,6 +82,80 @@ def render(source, output, settings, cancel, progress):
                     raise RuntimeError("Invalid mix samples")
                 result.T.astype("<f4").tofile(stream)
         progress("Setting loudness and limiting peaks")
-        subprocess.run([*ffmpeg, "-f", "f32le", "-ar", str(RATE), "-ac", "2", "-i", mixed,
-                        "-af", f"loudnorm=I={settings['target']}:TP=-1.2:LRA=11",
-                        "-ar", str(RATE), "-c:a", codec, output], check=True)
+        finish_mix(mixed, output, settings["target"], codec, cancel, progress)
+
+
+def measure(path):
+    import json
+    result = subprocess.run(["ffmpeg", "-nostdin", "-hide_banner", "-nostats", "-i", path,
+                             "-af", "loudnorm=print_format=json", "-f", "null", "-"],
+                            capture_output=True, text=True, check=True)
+    report = json.loads(result.stderr[result.stderr.rindex("{"):result.stderr.rindex("}") + 1])
+    return float(report["input_i"]), float(report["input_tp"])
+
+
+def finish_mix(mixed, output, target, codec, cancel, progress):
+    """Measure the rendered WAV and correct limited masters from the same float pass."""
+    first = mixed.with_name("normalized.wav")
+    subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-f", "f32le", "-ar", str(RATE),
+                    "-ac", "2", "-i", mixed, "-af", f"loudnorm=I={target}:TP=-1.2:LRA=11",
+                    "-ar", str(RATE), "-c:a", "pcm_f32le", first], check=True)
+    correct_delivery(first, output, target, codec, cancel, progress)
+
+
+def correct_delivery(first, output, target, codec, cancel, progress):
+    import numpy as np
+    import soundfile as sf
+    from scipy.ndimage import maximum_filter1d, uniform_filter1d
+    from scipy.signal import resample_poly
+
+    loudness, peak = measure(first)
+    if not math.isfinite(loudness) or not math.isfinite(peak):
+        raise ValueError("Studio could not measure loudness. Check the source for silence.")
+    progress(f"Checking Studio loudness · {loudness:.1f} LUFS")
+    subtype = {"pcm_s16le": "PCM_16", "pcm_s24le": "PCM_24", "pcm_f32le": "FLOAT"}[codec]
+    # Limit extra drive on dense mixes. Recompute from the float master on each try.
+    drive = min(3.0, target - loudness)
+    ceiling = -1.25
+    best_error = math.inf
+    candidate = first.with_name("candidate.wav")
+    for _ in range(3):
+        if cancel.is_set():
+            raise RuntimeError("Cancelled")
+        gain = 10 ** (drive / 20)
+        limit = 10 ** (ceiling / 20)
+        with sf.SoundFile(first) as source, sf.SoundFile(
+                candidate, "w", RATE, 2, subtype=subtype) as dest:
+            for start in range(0, len(source), BLOCK):
+                if cancel.is_set():
+                    raise RuntimeError("Cancelled")
+                # Overlap covers interpolation, lookahead and envelope smoothing.
+                pad = RATE // 10
+                left = min(start, pad)
+                source.seek(start - left)
+                audio = source.read(left + BLOCK + pad, dtype="float32") * gain
+                if peak + drive > ceiling:
+                    oversampled = resample_poly(audio, 4, 1, axis=0)
+                    peaks = np.abs(oversampled).reshape(-1, 8).max(axis=1)
+                    # Link channels. Smooth inside the peak window to avoid clipping.
+                    window = RATE // 100
+                    envelope = maximum_filter1d(peaks, 2 * window + 1)
+                    reduction = limit / np.maximum(limit, envelope)
+                    audio *= uniform_filter1d(reduction, window)[:, None]
+                dest.write(audio[left:left + BLOCK])
+        actual, tp = measure(candidate)
+        if not math.isfinite(actual) or not math.isfinite(tp):
+            raise ValueError("Cannot verify Studio output")
+        error = target - actual
+        if tp > -1.0:
+            ceiling -= tp + 1.1
+            continue
+        if abs(error) < best_error:
+            shutil.copyfile(candidate, output)
+            best_error = abs(error)
+            progress(f"Studio delivery · {actual:.2f} LUFS · {tp:.2f} dBTP")
+        if abs(error) <= 0.25 or (drive >= 3 and error > 0):
+            break
+        drive = min(3.0, drive + 1.5 * error)
+    if not math.isfinite(best_error):
+        raise ValueError("Studio could not enforce the true-peak ceiling")
