@@ -5,10 +5,25 @@ use serde_json::{json, Value};
 use std::process::Stdio;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
+pub fn runtime() -> Option<PathBuf> {
+    if let Some(root) = std::env::var_os("AUDIOMASTER_RUNTIME") {
+        return Some(root.into());
+    }
+    let exe = std::env::current_exe().ok()?;
+    let adjacent = exe.parent()?.parent()?;
+    if adjacent.join("server/hdemucs.pt").is_file() {
+        return Some(adjacent.into());
+    }
+    let installed = PathBuf::from("/Applications/AudioMaster.app/Contents/Resources/studio");
+    installed.join("server/hdemucs.pt").is_file().then_some(installed)
+}
+
 pub fn worker() -> Result<tokio::process::Command> {
-    let root = PathBuf::from(std::env::var_os("AUDIOMASTER_RUNTIME")
-        .context("Install the macOS Studio DMG to use the bundled engines")?);
+    let root = runtime().context("Install the macOS Studio DMG to use the bundled engines")?;
     let mut cmd = tokio::process::Command::new(root.join("python/bin/python3"));
+    let mut paths = vec![root.join("bin")];
+    paths.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()));
+    cmd.env("PATH", std::env::join_paths(paths)?);
     cmd.args(["-I", "-B", "-u"]).arg(root.join("server/desktop.py"))
         .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
     Ok(cmd)
@@ -95,6 +110,6 @@ pub async fn render(job: &MasteringJob, config: &Config, control: ProcessingCont
     }
     post.metadata.path = output.clone();
     control.report("complete", 1.0, 0, None, "Mastering complete");
-    Ok(MasteringResult { output_path: output, backend_used: mode.into(),
+    Ok(MasteringResult { output_path: output, backend_used: if mode == "studio" { "native".into() } else { mode.into() },
         pre_analysis: Some(pre), post_analysis: Some(post), params_applied: None, warnings })
 }

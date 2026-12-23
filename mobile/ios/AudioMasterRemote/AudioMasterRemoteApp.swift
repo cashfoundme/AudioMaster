@@ -51,6 +51,7 @@ final class Workspace: ObservableObject {
     @Published var tracks: [ImportedTrack] = []
     @Published var reference: ImportedTrack?
     @Published var selected: UUID?
+    @Published var nativeMix = NativeMix()
     @Published var bakuage = BakuageSettings()
     @Published var backend = UserDefaults.standard.string(forKey: "defaultBackend") ?? "auto"
     @Published var provider = UserDefaults.standard.string(forKey: "defaultProvider") ?? "ollama"
@@ -324,6 +325,7 @@ final class Workspace: ObservableObject {
         d.set(target, forKey: "defaultTarget")
     }
     func resetDefaults() {
+        nativeMix = NativeMix()
         bakuage = BakuageSettings()
         backend = "auto"; provider = "ollama"; format = "wav"; depth = 24; target = -14
         maxOffset = 1.5; albumMode = true; saveDefaults()
@@ -466,7 +468,7 @@ final class Workspace: ObservableObject {
         let snapshot = renderPreview ? chosen.map { [$0] } ?? [] : tracks
         let ref = analyze ? nil : reference
         let custom = !analyze && backend == "bakuage" ? bakuage : nil
-        let spec = JobSpec(bakuage: custom, tracks: renderPreview ? ["preview.wav"] : snapshot.map(\.name), reference: ref?.name,
+        let spec = JobSpec(native_mix: !analyze && backend == "native" ? nativeMix : nil, bakuage: custom, tracks: renderPreview ? ["preview.wav"] : snapshot.map(\.name), reference: ref?.name,
                            mode: analyze ? "analyze" : (custom == nil && !renderPreview && albumMode && snapshot.count > 1 ? "album" : "batch"),
                            backend: analyze ? "native" : backend, provider: provider, format: custom?.output_format ?? (renderPreview ? "wav" : format),
                            bit_depth: custom?.bit_depth ?? (renderPreview ? 32 : depth), target_lufs: target, max_relative_offset_lu: maxOffset, offsets: renderPreview ? [0] : snapshot.map(\.offset))
@@ -1389,11 +1391,19 @@ struct WorkspaceView: View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
                 Text("Backend").font(.headline)
-                help("Backend", "Native uses the Mac's deterministic mastering engine. Matchering compares your recording to a reference for tonal and dynamic matching. AI advisory proposes settings for native DSP; Local ML runs the compatibility model. Auto tries Matchering when a reference is provided and can fall back to Native.", recommendation: "Matchering with a suitable reference; Native for independent mastering.", apply: { model.backend = model.reference != nil ? "matchering" : "native" })
+                help("Backend", "Native uses the Mac’s bundled Hybrid Demucs engine and an optional tonal reference. Matchering compares your recording to a reference for tonal and dynamic matching. AI advisory proposes settings for native DSP; Local ML runs the compatibility model. Auto tries Matchering when a reference is provided and can fall back to Native.", recommendation: "Matchering with a suitable reference; Native for independent mastering.", apply: { model.backend = model.reference != nil ? "matchering" : "native" })
             }
             Picker("Backend", selection: $model.backend) {
                 Text("Auto").tag("auto"); Text("Native").tag("native"); Text("Matchering").tag("matchering"); Text("Bakuage Custom").tag("bakuage"); Text("AI advisor").tag("ai"); Text("Local ML").tag("local-ml")
             }.pickerStyle(.menu).disabled(model.settingsLocked)
+            if model.backend == "native" {
+                Group {
+                    Stepper("Bass weight · \(model.nativeMix.bass, specifier: "%.2f") dB", value: $model.nativeMix.bass, in: 0...5, step: 0.25)
+                    Stepper("Vocal presence · \(model.nativeMix.presence, specifier: "%.2f") dB", value: $model.nativeMix.presence, in: 0...4, step: 0.25)
+                    Stepper("Vocal room · \(Int(model.nativeMix.space))%", value: $model.nativeMix.space, in: 0...25)
+                    Text("A reference adjusts bass, vocal presence and highs around your settings.").font(.caption)
+                }.disabled(model.settingsLocked)
+            }
             if model.backend == "bakuage" {
                 Label("For previews and masters, your Mac uploads the source audio and any selected reference to Bakuage. Each track is rendered separately. Credentials stay on your Mac.", systemImage: "icloud.and.arrow.up")
                     .font(.subheadline).foregroundStyle(.orange)

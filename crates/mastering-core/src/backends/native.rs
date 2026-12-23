@@ -15,6 +15,35 @@ impl NativeBackend {
     }
 
     pub async fn process(&self, options: &MasteringOptions) -> Result<BackendOutput> {
+        // Native, Auto fallback and albums share the packaged stem renderer.
+        // The standalone DSP still supports hosts without Demucs and limiter bypass.
+        let native_mix = std::env::var("AUDIOMASTER_NATIVE_MIX").ok();
+        if !options.no_limiter && (crate::pipeline::custom::runtime().is_some() || native_mix.is_some()) {
+            let mut settings = serde_json::json!({
+                "bass": 2.5, "presence": 2.0, "space": 10.0,
+                "target": options.target_lufs, "depth": options.bit_depth,
+            });
+            if let Some(raw) = native_mix {
+                let mix: serde_json::Value = serde_json::from_str(&raw)?;
+                for key in ["bass", "presence", "space"] {
+                    if let Some(value) = mix.get(key) {
+                        settings[key] = value.clone();
+                    }
+                }
+            }
+            crate::pipeline::custom::execute(serde_json::json!({
+                "mode": "studio", "source": options.input_path,
+                "reference": options.reference_path, "output": options.output_path,
+                "settings": settings,
+            }), &options.control).await?;
+            return Ok(BackendOutput {
+                output_path: options.output_path.clone(),
+                params_applied: None,
+                backend_name: "native".into(),
+                message: "Mastered locally with Hybrid Demucs".into(),
+                warnings: Vec::new(),
+            });
+        }
         let analysis = match &options.pre_analysis {
             Some(analysis) => analysis.clone(),
             None => crate::analysis::analyze_file(&options.input_path).await?,

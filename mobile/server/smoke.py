@@ -43,6 +43,8 @@ def main():
         def run(mode, backend, names, reference=None, fmt="wav", offsets=None):
             spec = dict(mode=mode, backend=backend, tracks=names, reference=reference,
                         format=fmt, target_lufs=-14.0, offsets=offsets or [0]*len(names))
+            if backend == "native" and mode != "analyze" and (args.cli.resolve().parents[1] / "server/hdemucs.pt").exists():
+                spec["native_mix"] = {"bass": 2.5, "presence": 2, "space": 10}
             job = call("/jobs", "POST", spec)["id"]
             prefix = "/jobs/"+job
             for i, name in enumerate(names + ([reference] if reference else [])):
@@ -73,7 +75,7 @@ def main():
 
         try:
             run("analyze", "native", ["first.wav"])
-            run("batch", "native", ["first.wav"], fmt="mp3")
+            run("batch", "native", ["first.wav"], reference="reference.wav", fmt="mp3")
             run("album", "native", ["first.wav", "second.wav"], fmt="aac", offsets=[-0.25, 0.5])
             if args.matchering:
                 run("batch", "matchering", ["first.wav"], reference="reference.wav")

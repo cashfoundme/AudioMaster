@@ -44,7 +44,52 @@ def separate(mix, weights, cancel, progress):
             yield start, stems[:, :, :-OVERLAP]
 
 
-def render(source, output, settings, cancel, progress):
+def tonal_profile(audio, cancel):
+    """Robust band levels relative to the body of the mix, independent of gain."""
+    import numpy as np
+    from scipy.signal import welch
+
+    powers = []
+    for start in range(0, len(audio), RATE):
+        if cancel.is_set():
+            raise RuntimeError("Cancelled")
+        block = audio[start:start + RATE]
+        if len(block) < RATE // 2:
+            continue
+        freq, spectrum = welch(block.T, RATE, nperseg=4096)
+        edges = np.searchsorted(freq, [30, 120, 2000, 5000, 14000])
+        powers.append([spectrum[:, a:b].sum() for a, b in zip(edges, edges[1:])])
+    if not powers:
+        raise ValueError("Native tonal analysis needs at least half a second of audio")
+    power = np.asarray(powers)
+    body = power[:, 1]
+    if not np.isfinite(power).all() or body.max() < 1e-14:
+        raise ValueError("Insufficient midrange for reference matching")
+    # Exclude fades, breaks and silence. Avoid treating an absent band as recoverable.
+    active = power[body >= max(np.percentile(body, 95) * 0.1, body.max() * 0.001)]
+    relative = active[:, [0, 2, 3]] / active[:, 1:2]
+    return 10 * np.log10(np.maximum(np.median(relative, axis=0), 1e-10))
+
+
+def tonal_adjustments(source, reference):
+    import numpy as np
+
+    # Attenuate excess sub energy before the limiter. Cap boosts on lossy material.
+    difference = np.where(np.minimum(source, reference) > -40, reference - source, 0)
+    return np.clip(difference * [0.65, 0.5, 0.55], [-3, -1.5, -2], [1, 1.5, 2.5])
+
+
+def decode_audio(source, raw):
+    import numpy as np
+
+    subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-protocol_whitelist", "file",
+                    "-i", source, "-vn", "-ar", str(RATE), "-ac", "2",
+                    "-f", "f32le", raw], check=True)
+    return np.memmap(raw, dtype="<f4", mode="r", shape=(raw.stat().st_size // 8, 2))
+
+
+def render(source, output, settings, cancel, progress, reference=None):
+    from pedalboard import HighShelfFilter, LowShelfFilter
     import numpy as np
     from pedalboard import Compressor, HighpassFilter, LowpassFilter, PeakFilter, Pedalboard, Reverb
 
@@ -56,20 +101,34 @@ def render(source, output, settings, cancel, progress):
     weights = Path(__file__).with_name("hdemucs.pt")
     if not weights.is_file():
         raise RuntimeError("Install the Studio DMG with bundled Demucs weights.")
-    ffmpeg = ["ffmpeg", "-nostdin", "-v", "error", "-protocol_whitelist", "file"]
     with tempfile.TemporaryDirectory() as tmp:
         raw = Path(tmp) / "source.f32"
         mixed = Path(tmp) / "mixed.f32"
-        subprocess.run([*ffmpeg, "-i", source, "-vn", "-ar", str(RATE), "-ac", "2",
-                        "-f", "f32le", raw], check=True)
-        audio = np.memmap(raw, dtype="<f4", mode="r", shape=(raw.stat().st_size // 8, 2))
+        audio = decode_audio(source, raw)
+        bass_db = settings["bass"]
+        presence_db = settings["presence"]
+        tone = None
+        if reference:
+            progress("Comparing active sections with reference")
+            ref = decode_audio(reference, Path(tmp) / "reference.f32")
+            low, presence, air = tonal_adjustments(
+                tonal_profile(audio, cancel), tonal_profile(ref, cancel))
+            # Spend any bass cut on cancelling the added stem boost first.
+            bass_db = min(5, bass_db + low)
+            presence_db = min(4, max(0, presence_db + presence))
+            tone = Pedalboard([
+                LowShelfFilter(cutoff_frequency_hz=110, gain_db=min(0, bass_db), q=0.707),
+                HighShelfFilter(cutoff_frequency_hz=5600, gain_db=air, q=0.707),
+            ])
+            bass_db = max(0, bass_db)
+            progress(f"Reference adjustments · bass {low:+.1f}, presence {presence:+.1f}, highs {air:+.1f} dB")
         vocal = Pedalboard([HighpassFilter(cutoff_frequency_hz=100),
                             Compressor(threshold_db=-20, ratio=2.5, attack_ms=15, release_ms=110),
                             PeakFilter(cutoff_frequency_hz=3200, gain_db=2, q=0.8)])
         room = Pedalboard([HighpassFilter(cutoff_frequency_hz=230), LowpassFilter(cutoff_frequency_hz=7600),
                            Reverb(room_size=0.42, damping=0.65, wet_level=1, dry_level=0, width=1)])
-        bass_gain = math.pow(10, settings["bass"] / 20) - 1
-        vocal_gain = math.pow(10, settings["presence"] / 20) - 1
+        bass_gain = math.pow(10, bass_db / 20) - 1
+        vocal_gain = math.pow(10, presence_db / 20) - 1
         # Add only the requested changes to the original mix to limit separation artifacts.
         with mixed.open("wb") as stream:
             for offset, (bass, voice) in separate(audio, weights, cancel, progress):
@@ -78,6 +137,8 @@ def render(source, output, settings, cancel, progress):
                 wet = room(lead, RATE, reset=False)
                 result = dry + bass_gain * np.tanh(1.4 * bass) / 1.4
                 result += vocal_gain * lead + (settings["space"] / 100) * wet
+                if tone is not None:
+                    result = tone(result, RATE, reset=False)
                 if not np.isfinite(result).all():
                     raise RuntimeError("Invalid mix samples")
                 result.T.astype("<f4").tofile(stream)

@@ -40,7 +40,7 @@ def main():
         reference = Path(job["reference"]) if job.get("reference") else None
         client.render(source, reference, job["settings"], output, print)
     elif job["mode"] == "studio":
-        studio.render(source, output, job["settings"], stop, print)
+        studio.render(source, output, job["settings"], stop, print, job.get("reference"))
     else:
         raise ValueError("Unknown mastering option")
 

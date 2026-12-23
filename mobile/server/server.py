@@ -81,6 +81,13 @@ def validate(data):
     depth = data.get("bit_depth", 24)
     if type(depth) is not int or depth not in (16, 24, 32):
         raise APIError(400, "Invalid bit depth")
+    mix = None
+    if backend == "native" and data.get("native_mix") is not None:
+        values = data["native_mix"]
+        if not isinstance(values, dict):
+            raise APIError(400, "Invalid Native mix")
+        mix = {key: number(values.get(key), 0, limit)
+               for key, limit in (("bass", 5), ("presence", 4), ("space", 25))}
     custom = None
     if backend == "bakuage":
         if mode != "batch":
@@ -94,7 +101,7 @@ def validate(data):
     offsets = data.get("offsets", [0] * len(tracks))
     if not isinstance(offsets, list) or len(offsets) != len(tracks):
         raise APIError(400, "One offset required per track")
-    return dict(bakuage=custom, tracks=tracks, reference=reference, mode=mode, backend=backend, format=fmt,
+    return dict(native_mix=mix, bakuage=custom, tracks=tracks, reference=reference, mode=mode, backend=backend, format=fmt,
                 provider=provider, bit_depth=depth, target_lufs=number(data.get("target_lufs", -14), -24, -5),
                 max_relative_offset_lu=number(data.get("max_relative_offset_lu", 1.5), 0, 3),
                 offsets=[number(v, -3, 3) for v in offsets])
@@ -250,7 +257,11 @@ class Bridge:
         with job.lock:
             if job.cancel.is_set():
                 raise RuntimeError("Cancelled")
-            job.process = subprocess.Popen([self.cli, *map(str, args)], cwd=PROJECT, env=self.env,
+            env = self.env.copy()
+            env.pop("AUDIOMASTER_NATIVE_MIX", None)
+            if job.spec.get("native_mix"):
+                env["AUDIOMASTER_NATIVE_MIX"] = json.dumps(job.spec["native_mix"])
+            job.process = subprocess.Popen([self.cli, *map(str, args)], cwd=PROJECT, env=env,
                                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
                                            start_new_session=True)
             process = job.process

@@ -22,9 +22,13 @@ const fields = [["target_loudness", "Target (dB)"], ["ceiling", "Ceiling (dB)"],
 </script>
 
 <template>
-  <section v-if="state.selectedBackend === 'studio'" class="engine">
-    <h3>Studio mix</h3>
-    <p>Hybrid Demucs separates bass and vocals on this Mac. Blend in compressed vocals and a stereo room, then set the final loudness.</p>
+  <section v-if="state.selectedBackend === 'native'" class="engine">
+    <h3>Native mix</h3>
+    <div class="reference">
+      <button class="btn btn-ghost btn-sm" @click="$emit('reference')">{{ state.referenceFile?.split('/').pop() || 'Choose reference' }}</button>
+      <button class="btn btn-ghost btn-sm" v-if="state.referenceFile" @click="state.referenceFile = null">Remove</button>
+    </div>
+    <p>Hybrid Demucs separates bass and vocals locally. A reference adjusts bass, vocal presence and highs around your settings.</p>
     <label v-for="[key, label, max, unit] in mix" :key="key" class="slider">
       {{ label }} <output>{{ state.studio[key] }} {{ unit }}</output>
       <input type="range" :min="key === 'target' ? -24 : 0" :max="max"

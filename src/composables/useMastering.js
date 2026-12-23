@@ -77,6 +77,7 @@ async function loadConfig() {
     }
     if (state.config?.general) {
       state.selectedBackend = state.config.general.default_backend || "auto";
+      if (state.selectedBackend === "studio") state.selectedBackend = "native";
       state.bitDepth = state.config.general.default_bit_depth || 24;
       state.outputFormat = state.config.general.default_format || "wav";
       state.targetLufs = state.config.general.target_lufs ?? -14.0;
@@ -193,13 +194,13 @@ function buildRequest(track, outputPath) {
   const jobId = globalThis.crypto?.randomUUID?.() || `job-${Date.now()}-${track.id}`;
   state.currentJobId = jobId;
   const cloud = state.selectedBackend === "bakuage";
-  const studio = state.selectedBackend === "studio";
+  const studio = state.selectedBackend === "native" && state.backends.some(b => b.stem_controls);
   return {
     job_id: jobId,
     overwrite: false,
     input_path: track.path,
     output_path: outputPath || null,
-    reference_path: studio ? null : state.referenceFile || null,
+    reference_path: state.referenceFile || null,
     custom: cloud ? { ...state.bakuage } : studio ? { ...state.studio } : null,
     backend: state.selectedBackend,
     ai_provider: state.selectedBackend === "ai" ? state.selectedProvider : null,

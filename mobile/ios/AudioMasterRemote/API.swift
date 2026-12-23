@@ -98,7 +98,14 @@ struct BakuageSettings: Encodable {
     var sample_rate = 44100
 }
 
+struct NativeMix: Encodable {
+    var bass = 2.5
+    var presence = 2.0
+    var space = 10.0
+}
+
 struct JobSpec: Encodable {
+    var native_mix: NativeMix? = nil
     let bakuage: BakuageSettings?
     let tracks: [String]
     let reference: String?

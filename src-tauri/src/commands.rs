@@ -152,6 +152,7 @@ pub struct MasterResult {
 
 #[derive(Serialize)]
 pub struct BackendStatus {
+    pub stem_controls: bool,
     pub name: String,
     pub available: bool,
     pub description: String,
@@ -328,6 +329,15 @@ pub async fn get_waveform_data(path: String, num_points: usize) -> Result<Vec<[f
     })?
 }
 
+fn custom_mode(request: &MasterRequest) -> Option<&'static str> {
+    match request.backend.as_deref() {
+        Some("bakuage") => Some("bakuage"),
+        Some("studio") => Some("studio"),
+        Some("native") if request.custom.is_some() => Some("studio"),
+        _ => None,
+    }
+}
+
 fn build_job(request: &MasterRequest) -> Result<(MasteringJob, Config), String> {
     let config = load_desktop_config().map_err(|e| {
         mastering_error_to_response(MasteringError::InvalidConfig {
@@ -446,7 +456,7 @@ pub async fn master_file(
         .map_err(|_| "Mastering job registry is unavailable".to_string())?
         .insert(job_id.clone(), control.clone());
 
-    let result = if let Some(mode @ ("bakuage" | "studio")) = request.backend.as_deref() {
+    let result = if let Some(mode) = custom_mode(&request) {
         pipeline::custom::render(&job, &config, control, request.overwrite, mode,
             &request.custom.unwrap_or_default()).await
     } else {
@@ -493,6 +503,7 @@ pub async fn create_mastering_preview(request: MasterRequest) -> Result<PreviewR
     pipeline::validate_input(&job.input_path).map_err(mastering_error_to_response)?;
     let preview_id = request
         .job_id
+        .clone()
         .unwrap_or_else(|| format!("{}-{}", std::process::id(), now_millis()));
     let safe_id: String = preview_id
         .chars()
@@ -524,7 +535,7 @@ pub async fn create_mastering_preview(request: MasterRequest) -> Result<PreviewR
     job.format = Some(AudioFormat::Wav);
     job.bit_depth = Some(32);
     job.dry_run = false;
-    let result = if let Some(mode @ ("bakuage" | "studio")) = request.backend.as_deref() {
+    let result = if let Some(mode) = custom_mode(&request) {
         let mut settings = request.custom.unwrap_or_default();
         if mode == "bakuage" {
             settings["output_format"] = "wav".into();
@@ -793,7 +804,7 @@ pub async fn check_backends() -> Result<Vec<BackendStatus>, String> {
     let config = load_desktop_config()?;
 
     let backends = vec![
-        (Backend::Native, "Deterministic native mastering"),
+        (Backend::Native, if pipeline::custom::runtime().is_some() { "Local Hybrid Demucs mix" } else { "Native mastering" }),
         (Backend::Matchering, "Reference-based mastering"),
         (Backend::Ai, "AI-assisted mastering"),
         (Backend::LocalMl, "Local ML models"),
@@ -804,6 +815,7 @@ pub async fn check_backends() -> Result<Vec<BackendStatus>, String> {
         let engine = MasteringEngine::from_config(backend, &config);
         let available = engine.check_available().await.unwrap_or(false);
         results.push(BackendStatus {
+            stem_controls: matches!(backend, Backend::Native) && pipeline::custom::runtime().is_some(),
             name: backend.to_string(),
             available,
             description: description.to_string(),
@@ -811,9 +823,9 @@ pub async fn check_backends() -> Result<Vec<BackendStatus>, String> {
     }
 
     if std::env::var_os("AUDIOMASTER_RUNTIME").is_some() {
-        for (name, description) in [("Bakuage", "Custom cloud mastering"), ("Studio", "Local Hybrid Demucs mix")] {
-            results.push(BackendStatus { name: name.into(), available: true, description: description.into() });
-        }
+        results.push(BackendStatus {
+            stem_controls: false, name: "Bakuage".into(), available: true, description: "Custom cloud mastering".into(),
+        });
     }
     Ok(results)
 }

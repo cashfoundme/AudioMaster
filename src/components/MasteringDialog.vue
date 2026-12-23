@@ -11,7 +11,8 @@ const props = defineProps({
 });
 
 const emit = defineEmits(["close", "master", "reference", "preview"]);
-const custom = computed(() => ["bakuage", "studio"].includes(props.state.selectedBackend));
+const custom = computed(() => props.state.selectedBackend === "bakuage" ||
+  (props.state.selectedBackend === "native" && props.backends.some(b => b.stem_controls)));
 
 const { state: lm, refresh } = useLmStudio();
 
@@ -68,9 +69,9 @@ function modelLabel(m) {
                 }"
                 @click="b.available ? (state.selectedBackend = b.name.toLowerCase()) : null"
               >
-                <span class="backend-name">{{ b.name }}</span>
+                <span class="backend-name">{{ b.stem_controls ? 'Native' : b.name }}</span>
                 <span class="backend-status" :class="{ ok: b.available }">
-                  {{ b.name === 'Studio' ? 'Local Demucs' : b.name === 'Bakuage' ? 'Cloud' : b.available ? 'Ready' : 'N/A' }}
+                  {{ b.stem_controls ? 'Local Demucs' : b.name === 'Bakuage' ? 'Cloud' : b.available ? 'Ready' : 'N/A' }}
                 </span>
               </button>
             </div>
