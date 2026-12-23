@@ -207,7 +207,7 @@ function buildRequest(track, outputPath) {
     lmstudio_model: state.selectedProvider === "lmstudio" ? state.selectedLmStudioModel || null : null,
     bit_depth: cloud ? state.bakuage.bit_depth : studio ? state.studio.depth : state.bitDepth,
     format: cloud ? state.bakuage.output_format : studio ? "wav" : state.outputFormat,
-    target_lufs: state.targetLufs,
+    target_lufs: studio ? state.studio.target : state.targetLufs,
     preset: cloud || studio ? null : state.selectedPreset,
     no_limiter: state.noLimiter,
   };

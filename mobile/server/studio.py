@@ -113,14 +113,15 @@ def render(source, output, settings, cancel, progress, reference=None):
             ref = decode_audio(reference, Path(tmp) / "reference.f32")
             low, presence, air = tonal_adjustments(
                 tonal_profile(audio, cancel), tonal_profile(ref, cancel))
-            # Spend any bass cut on cancelling the added stem boost first.
-            bass_db = min(5, bass_db + low)
+            # A stem boost alone cannot correct bass already dominant in the mix.
+            # Reduce the added stem and shape the full mix before peak limiting.
+            bass_db = min(5, max(0, bass_db + low))
             presence_db = min(4, max(0, presence_db + presence))
             tone = Pedalboard([
-                LowShelfFilter(cutoff_frequency_hz=110, gain_db=min(0, bass_db), q=0.707),
+                LowShelfFilter(cutoff_frequency_hz=110, gain_db=min(0, low), q=0.707),
+                PeakFilter(cutoff_frequency_hz=3200, gain_db=presence, q=0.85),
                 HighShelfFilter(cutoff_frequency_hz=5600, gain_db=air, q=0.707),
             ])
-            bass_db = max(0, bass_db)
             progress(f"Reference adjustments · bass {low:+.1f}, presence {presence:+.1f}, highs {air:+.1f} dB")
         vocal = Pedalboard([HighpassFilter(cutoff_frequency_hz=100),
                             Compressor(threshold_db=-20, ratio=2.5, attack_ms=15, release_ms=110),
