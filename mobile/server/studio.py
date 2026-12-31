@@ -157,11 +157,10 @@ def measure(path):
 
 
 def finish_mix(mixed, output, target, codec, cancel, progress):
-    """Measure the rendered WAV and correct limited masters from the same float pass."""
-    first = mixed.with_name("normalized.wav")
+    """Keep section levels intact by measuring the mix before applying whole-track gain."""
+    first = mixed.with_name("premaster.wav")
     subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-f", "f32le", "-ar", str(RATE),
-                    "-ac", "2", "-i", mixed, "-af", f"loudnorm=I={target}:TP=-1.2:LRA=11",
-                    "-ar", str(RATE), "-c:a", "pcm_f32le", first], check=True)
+                    "-ac", "2", "-i", mixed, "-c:a", "copy", first], check=True)
     correct_delivery(first, output, target, codec, cancel, progress)
 
 
@@ -176,8 +175,10 @@ def correct_delivery(first, output, target, codec, cancel, progress):
         raise ValueError("Studio could not measure loudness. Check the source for silence.")
     progress(f"Checking Studio loudness · {loudness:.1f} LUFS")
     subtype = {"pcm_s16le": "PCM_16", "pcm_s24le": "PCM_24", "pcm_f32le": "FLOAT"}[codec]
-    # Limit extra drive on dense mixes. Recompute from the float master on each try.
-    drive = min(3.0, target - loudness)
+    # Use a fixed gain across the track. Cap the extra gain used to recover loudness
+    # lost to limiting, and recompute from the same float mix on each try.
+    drive = target - loudness
+    max_drive = drive + 3.0
     ceiling = -1.25
     best_error = math.inf
     candidate = first.with_name("candidate.wav")
@@ -216,8 +217,8 @@ def correct_delivery(first, output, target, codec, cancel, progress):
             shutil.copyfile(candidate, output)
             best_error = abs(error)
             progress(f"Studio delivery · {actual:.2f} LUFS · {tp:.2f} dBTP")
-        if abs(error) <= 0.25 or (drive >= 3 and error > 0):
+        if abs(error) <= 0.25 or (drive >= max_drive and error > 0):
             break
-        drive = min(3.0, drive + 1.5 * error)
+        drive = min(max_drive, drive + 1.5 * error)
     if not math.isfinite(best_error):
         raise ValueError("Studio could not enforce the true-peak ceiling")

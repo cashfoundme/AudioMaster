@@ -36,6 +36,40 @@ class StudioDeliveryTest(unittest.TestCase):
         reference[2] = -90
         self.assertEqual(studio.tonal_adjustments(source, reference)[2], 0)
 
+    def test_master_preserves_loudness_lift_when_beat_enters(self):
+        import numpy as np
+        import soundfile as sf
+
+        rate = studio.RATE
+        t = np.arange(rate * 24) / rate
+        intro = 0.16 * np.sin(2 * np.pi * 330 * t)
+        kick = 0.70 * np.sin(2 * np.pi * 47 * t) * np.exp(-22 * (t % 0.5)) * (t >= 8)
+        body = 0.06 * np.sin(2 * np.pi * 170 * t) * (t >= 8)
+        mix = np.column_stack((intro + kick + body, 0.9 * intro + kick - body))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            raw = root / "mix.f32"
+            output = root / "out.wav"
+            mix.astype("<f4").tofile(raw)
+            studio.finish_mix(raw, output, -10, "pcm_s24le", threading.Event(), lambda _: None)
+            master, _ = sf.read(output)
+
+            def section_lift(audio):
+                excerpt = root / "excerpt.wav"
+                sf.write(excerpt, audio[3 * rate:8 * rate], rate, subtype="FLOAT")
+                before, _ = studio.measure(excerpt)
+                sf.write(excerpt, audio[11 * rate:21 * rate], rate, subtype="FLOAT")
+                after, _ = studio.measure(excerpt)
+                return after - before
+
+            master_lift = section_lift(master)
+            self.assertGreater(master_lift, 0.5)
+            self.assertLess(abs(master_lift - section_lift(mix)), 1.25)
+            loudness, peak = studio.measure(output)
+            self.assertLessEqual(abs(loudness + 10), 0.5)
+            self.assertLessEqual(peak, -1.0)
+
     def test_bass_heavy_master_closes_gap_without_clipping(self):
         import numpy as np
         import soundfile as sf
